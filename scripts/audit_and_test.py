@@ -285,6 +285,169 @@ class TestSyncEngineAndVFS(unittest.TestCase):
         shared_entries = vfs.readdir("/Compartilhados comigo", None)
         self.assertIn("Contrato.pdf", shared_entries)
 
+    def test_vfs_nautilus_trash_interception_and_posix_ops(self):
+        from core.vfs import FuseOSError
+        self.db.upsert_item({
+            "id": "folder_shared_1",
+            "account_id": self.acc_id,
+            "name": "Licitação de cantina",
+            "parent_id": "root",
+            "mime_type": "application/vnd.google-apps.folder",
+            "is_directory": 1,
+        })
+        vfs = GoogleDriveFUSE(self.db, self.cache, self.api, self.acc_id, volume_name="TestDrive")
+
+        # Simulate Nautilus/gvfsd-trash exact sequence (mkdir .Trash-1000, create trashinfo, chmod 0600, rename)
+        vfs.mkdir("/.Trash-1000", 0o700)
+        vfs.mkdir("/.Trash-1000/info", 0o700)
+        vfs.mkdir("/.Trash-1000/files", 0o700)
+        fh = vfs.create("/.Trash-1000/info/Licitação de cantina.trashinfo.OWO6Y3", 0o600)
+        vfs.write("/.Trash-1000/info/Licitação de cantina.trashinfo.OWO6Y3", b"[Trash Info]\nPath=Licita%C3%A7%C3%A3o\n", 0, fh)
+        self.assertEqual(vfs.chmod("/.Trash-1000/info/Licitação de cantina.trashinfo.OWO6Y3", 0o600), 0)
+        vfs.release("/.Trash-1000/info/Licitação de cantina.trashinfo.OWO6Y3", fh)
+        vfs.rename(
+            "/.Trash-1000/info/Licitação de cantina.trashinfo.OWO6Y3",
+            "/.Trash-1000/info/Licitação de cantina.trashinfo",
+        )
+        # Moving item into .Trash-1000/files/ must intercept and trash on Drive immediately!
+        vfs.rename("/Licitação de cantina", "/.Trash-1000/files/Licitação de cantina")
+
+        # 1. Must disappear from root immediately (no stale UI item)
+        self.assertNotIn("Licitação de cantina", vfs.readdir("/", None))
+        with self.assertRaises(FuseOSError):
+            vfs.getattr("/Licitação de cantina")
+
+        # 2. Must NOT pollute SQLite with .Trash-1000 or .trashinfo
+        self.assertIsNone(self.db.get_item_by_path("root", ".Trash-1000", account_id=self.acc_id))
+
+        # 3. Delete operation must be queued for the real Drive ID with parent_id
+        ops = self.db.get_pending_operations(account_id=self.acc_id)
+        del_ops = [o for o in ops if o["op_type"] == "delete" and o["item_id"] == "folder_shared_1"]
+        self.assertEqual(len(del_ops), 1)
+        self.assertEqual(del_ops[0]["source_path"], "root")
+
+    def test_shared_item_delete_fallback_remove_parents(self):
+        from core.api import DriveAPI
+        auth = MagicMock()
+        auth.get_valid_token.return_value = "fake_token"
+        api = DriveAPI(auth, self.acc_id)
+
+        calls = []
+
+        def fake_request_json(url, method="GET", payload=None, timeout=15):
+            calls.append((method, url, payload))
+            # First call: PATCH trashed=True fails with 403 -> returns None
+            if method == "PATCH" and payload == {"trashed": True}:
+                return None
+            # Second call: GET metadata shows shared item with canRemoveMyDriveParent=True
+            if method == "GET":
+                return {
+                    "id": "shared_folder_42",
+                    "ownedByMe": False,
+                    "trashed": False,
+                    "parents": ["real_root_id"],
+                    "capabilities": {"canTrash": False, "canRemoveMyDriveParent": True},
+                }
+            # Third call: PATCH removeParents=real_root_id succeeds!
+            if method == "PATCH" and "removeParents=real_root_id" in url:
+                return {"id": "shared_folder_42"}
+            return None
+
+        api._request_json = fake_request_json
+        self.assertTrue(api.delete_file("shared_folder_42", permanent=False, parent_id="root"))
+        self.assertEqual(len(calls), 3)
+
+    def test_concurrent_chunk_read_no_race_and_single_download(self):
+        import threading
+        payload = bytes(range(256)) * 4096  # 1 MiB
+        call_count = {"n": 0}
+        count_lock = threading.Lock()
+
+        def slow_read_range(fid, offset, length):
+            with count_lock:
+                call_count["n"] += 1
+            time.sleep(0.05)
+            return payload[offset:offset + length]
+
+        self.api.read_range = slow_read_range
+        self.db.upsert_item({
+            "id": "video_1",
+            "account_id": self.acc_id,
+            "name": "clip.mp4",
+            "parent_id": "root",
+            "mime_type": "video/mp4",
+            "size": len(payload),
+            "is_directory": 0,
+        })
+
+        results = []
+        errors = []
+
+        def worker(off, ln):
+            try:
+                results.append((off, ln, self.cache.read("video_1", off, ln, len(payload))))
+            except Exception as e:
+                errors.append(e)
+
+        threads = [
+            threading.Thread(target=worker, args=(i * 1024, 4096))
+            for i in range(8)
+        ]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(call_count["n"], 1, "Per-chunk lock must prevent duplicate thundering-herd downloads!")
+        self.assertEqual(len(results), 8)
+        for off, ln, data in results:
+            self.assertEqual(data, payload[off:off + ln])
+
+    def test_api_read_range_retries_403_rate_limit(self):
+        import io
+        import urllib.error
+        from core.api import DriveAPI
+        auth = MagicMock()
+        auth.get_valid_token.return_value = "fake_token"
+        api = DriveAPI(auth, self.acc_id)
+
+        attempts = {"n": 0}
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+            def read(self):
+                return b"VIDEO_HEADER_OK"
+
+        def fake_urlopen(req, timeout=20):
+            attempts["n"] += 1
+            if attempts["n"] == 1:
+                body = io.BytesIO(b'{"error":{"code":403,"errors":[{"reason":"rateLimitExceeded"}]}}')
+                raise urllib.error.HTTPError(req.full_url, 403, "Forbidden", {}, body)
+            return FakeResp()
+
+        api._urlopen = fake_urlopen
+        data = api.read_range("vid_403", 0, 15)
+        self.assertEqual(data, b"VIDEO_HEADER_OK")
+        self.assertEqual(attempts["n"], 2)
+
+    def test_freedesktop_thumbnail_writer(self):
+        import io
+        from PIL import Image
+        from core.thumbnails import _write_freedesktop_png, _read_png_thumb_mtime, _read_png_thumb_uri
+
+        buf = io.BytesIO()
+        Image.new("RGB", (320, 180), color=(30, 120, 220)).save(buf, format="JPEG")
+        out_png = os.path.join(self.tmp, "thumb_test.png")
+        uri = "file:///mnt/seagate/Giovanni%20Augusto/Epis%C3%B3dio%202/cortes%20briefing.mp4"
+        ok = _write_freedesktop_png(buf.getvalue(), out_png, uri, 1795644000, max_dim=512)
+        self.assertTrue(ok)
+        self.assertEqual(_read_png_thumb_uri(out_png), uri)
+        self.assertEqual(_read_png_thumb_mtime(out_png), "1795644000")
+
 
 class TestAdvancedUILogic(unittest.TestCase):
     def setUp(self):

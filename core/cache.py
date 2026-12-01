@@ -13,16 +13,30 @@ from core.docs_converter import is_google_workspace_doc, export_document_offline
 
 
 class CacheManager:
-    def __init__(self, db, api, chunk_size_mb: int = 16, max_cache_size_gb: int = 10, cache_dir: Optional[str] = None):
+    def __init__(self, db, api, chunk_size_mb: int = 4, max_cache_size_gb: int = 10, cache_dir: Optional[str] = None):
         ensure_directories()
         self.db = db
         self.api = api
-        self.chunk_size = chunk_size_mb * 1024 * 1024
+        self.chunk_size = max(1, int(chunk_size_mb)) * 1024 * 1024
         self.max_cache_bytes = max_cache_size_gb * 1024 * 1024 * 1024
         self.cache_dir = cache_dir or CACHE_DIR
         self._last_quota_check = 0.0
         self._quota_lock = threading.Lock()
+        self._chunk_locks_guard = threading.Lock()
+        self._chunk_locks = {}
         os.makedirs(self.cache_dir, exist_ok=True)
+
+    def _get_chunk_lock(self, item_id: str, chunk_index: int) -> threading.Lock:
+        key = (item_id, chunk_index)
+        with self._chunk_locks_guard:
+            lock = self._chunk_locks.get(key)
+            if lock is None:
+                # Keep lock table bounded
+                if len(self._chunk_locks) > 2048:
+                    self._chunk_locks = {k: v for k, v in self._chunk_locks.items() if v.locked()}
+                lock = threading.Lock()
+                self._chunk_locks[key] = lock
+            return lock
 
     def _get_item_dir(self, item_id: str) -> str:
         d = os.path.join(self.cache_dir, item_id)
@@ -102,49 +116,72 @@ class CacheManager:
         return bytes(result)
 
     def _ensure_chunk(self, item_id: str, chunk_index: int, chunk_offset: int, total_size: int) -> bytes:
-        chunk_path = self._get_chunk_path(item_id, chunk_index)
-        now = int(time.time())
-
-        if os.path.exists(chunk_path):
-            with open(chunk_path, "rb") as f:
-                data = f.read()
-            with self.db._get_connection() as conn:
-                conn.execute(
-                    "UPDATE cache_blocks SET last_access = ? WHERE item_id = ? AND chunk_index = ?",
-                    (now, item_id, chunk_index),
-                )
-                conn.commit()
-            return data
-
         chunk_len = min(self.chunk_size, total_size - chunk_offset)
         if chunk_len <= 0:
             return b""
 
-        data = self.api.read_range(item_id, chunk_offset, chunk_len)
-        if len(data) != chunk_len:
-            full_path = self._get_full_cache_path(item_id)
-            if self.api.download_full_file(item_id, full_path) and os.path.getsize(full_path) == total_size:
-                with open(full_path, "rb") as f:
-                    f.seek(chunk_offset)
-                    data = f.read(chunk_len)
-            elif os.path.exists(full_path):
-                os.remove(full_path)
+        chunk_path = self._get_chunk_path(item_id, chunk_index)
+        chunk_lock = self._get_chunk_lock(item_id, chunk_index)
+
+        with chunk_lock:
+            now = int(time.time())
+
+            if os.path.exists(chunk_path):
+                try:
+                    with open(chunk_path, "rb") as f:
+                        data = f.read()
+                    if len(data) == chunk_len:
+                        with self.db._get_connection() as conn:
+                            conn.execute(
+                                "UPDATE cache_blocks SET last_access = ? WHERE item_id = ? AND chunk_index = ?",
+                                (now, item_id, chunk_index),
+                            )
+                            conn.commit()
+                        return data
+                except OSError:
+                    pass
+
+            data = self.api.read_range(item_id, chunk_offset, chunk_len)
             if len(data) != chunk_len:
-                raise OSError(f"Incomplete range read: expected {chunk_len} bytes, got {len(data)}")
+                # Only fall back to full download for reasonably small files (<= 32 MB) so
+                # large video reads never hang synchronously trying to download hundreds of MB.
+                if total_size <= 32 * 1024 * 1024:
+                    full_path = self._get_full_cache_path(item_id)
+                    if self.api.download_full_file(item_id, full_path) and os.path.exists(full_path) and os.path.getsize(full_path) == total_size:
+                        with open(full_path, "rb") as f:
+                            f.seek(chunk_offset)
+                            data = f.read(chunk_len)
+                    elif os.path.exists(full_path):
+                        try:
+                            os.remove(full_path)
+                        except OSError:
+                            pass
+                if len(data) != chunk_len:
+                    raise OSError(f"Incomplete range read: expected {chunk_len} bytes, got {len(data)}")
 
-        with open(chunk_path, "wb") as f:
-            f.write(data)
+            tmp_path = f"{chunk_path}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp_path, "wb") as f:
+                    f.write(data)
+                os.replace(tmp_path, chunk_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
 
-        with self.db._get_connection() as conn:
-            conn.execute("""
-            INSERT INTO cache_blocks (item_id, chunk_index, offset, length, cached_at, last_access, is_dirty)
-            VALUES (?, ?, ?, ?, ?, ?, 0)
-            ON CONFLICT(item_id, chunk_index) DO UPDATE SET last_access=excluded.last_access;
-            """, (item_id, chunk_index, chunk_offset, len(data), now, now))
-            conn.commit()
+            with self.db._get_connection() as conn:
+                conn.execute("""
+                INSERT INTO cache_blocks (item_id, chunk_index, offset, length, cached_at, last_access, is_dirty)
+                VALUES (?, ?, ?, ?, ?, ?, 0)
+                ON CONFLICT(item_id, chunk_index) DO UPDATE SET last_access=excluded.last_access;
+                """, (item_id, chunk_index, chunk_offset, len(data), now, now))
+                conn.commit()
 
-        self.enforce_quota_if_needed()
-        return data
+            self.enforce_quota_if_needed()
+            return data
 
     def pin_file_offline(self, item_id: str, total_size: int = 0, export_mode: str = "OPEN_DOCUMENT") -> bool:
         """Download entire file (or export Google Workspace doc) for full offline availability."""
@@ -203,10 +240,12 @@ class CacheManager:
         self.db.update_sync_status(item_id, "online_only", local_cache_path=None)
 
     def write_direct(self, item_id: str, data: bytes) -> str:
-        """Write modified file directly to full cache and mark dirty for sync worker."""
+        """Write modified file directly to full cache atomically and mark dirty for sync worker."""
         full_path = self._get_full_cache_path(item_id)
-        with open(full_path, "wb") as f:
+        tmp_path = f"{full_path}.{threading.get_ident()}.tmp"
+        with open(tmp_path, "wb") as f:
             f.write(data)
+        os.replace(tmp_path, full_path)
         self.db.update_sync_status(item_id, "syncing", local_cache_path=full_path)
         return full_path
 

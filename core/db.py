@@ -171,6 +171,7 @@ class MetadataDB:
                 ("is_shared", "INTEGER DEFAULT 0"),
                 ("drive_id", "TEXT DEFAULT ''"),
                 ("is_starred", "INTEGER DEFAULT 0"),
+                ("thumbnail_link", "TEXT DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     cursor.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_def};")
@@ -200,6 +201,7 @@ class MetadataDB:
             "is_shared": 0,
             "drive_id": "",
             "is_starred": 0,
+            "thumbnail_link": "",
         }
         batch = []
         for item_data in items_list:
@@ -214,12 +216,12 @@ class MetadataDB:
                 id, account_id, name, parent_id, mime_type, is_directory,
                 size, md5_checksum, modified_time, created_time,
                 is_pinned, is_trashed, sync_status, local_cache_path,
-                is_shared, drive_id, is_starred
+                is_shared, drive_id, is_starred, thumbnail_link
             ) VALUES (
                 :id, :account_id, :name, :parent_id, :mime_type, :is_directory,
                 :size, :md5_checksum, :modified_time, :created_time,
                 :is_pinned, :is_trashed, :sync_status, :local_cache_path,
-                :is_shared, :drive_id, :is_starred
+                :is_shared, :drive_id, :is_starred, :thumbnail_link
             )
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
@@ -234,6 +236,7 @@ class MetadataDB:
                 is_shared=MAX(items.is_shared, excluded.is_shared),
                 drive_id=CASE WHEN excluded.drive_id != '' THEN excluded.drive_id ELSE items.drive_id END,
                 is_starred=excluded.is_starred,
+                thumbnail_link=CASE WHEN excluded.thumbnail_link != '' THEN excluded.thumbnail_link ELSE items.thumbnail_link END,
                 sync_status=CASE WHEN items.is_pinned=1 THEN 'pinned' ELSE excluded.sync_status END,
                 local_cache_path=coalesce(items.local_cache_path, excluded.local_cache_path);
             """, batch)
@@ -509,6 +512,78 @@ class MetadataDB:
     def mark_item_trashed(self, item_id: str, trashed: bool = True):
         with self._get_connection() as conn:
             conn.execute("UPDATE items SET is_trashed = ? WHERE id = ?", (1 if trashed else 0, item_id))
+            conn.commit()
+
+    def mark_tree_trashed(self, item_id: str, trashed: bool = True):
+        """Mark an item and all its descendant items (if a folder) as trashed/untrashed immediately."""
+        flag = 1 if trashed else 0
+        with self._get_connection() as conn:
+            stack = [item_id]
+            visited = set()
+            to_update = []
+            while stack:
+                curr = stack.pop()
+                if curr in visited:
+                    continue
+                visited.add(curr)
+                to_update.append((flag, curr))
+                rows = conn.execute("SELECT id FROM items WHERE parent_id = ?", (curr,)).fetchall()
+                for r in rows:
+                    stack.append(r["id"])
+            conn.executemany("UPDATE items SET is_trashed = ? WHERE id = ?", to_update)
+            conn.commit()
+
+    def delete_synthetic_item(self, item_id: str):
+        """Remove a never-uploaded local_* synthetic item and cancel its pending operations."""
+        with self._get_connection() as conn:
+            conn.execute("DELETE FROM items WHERE id = ?", (item_id,))
+            conn.execute(
+                "UPDATE operations SET status = 'completed', error_message = 'Cancelled local temp item' "
+                "WHERE item_id = ? AND status IN ('pending', 'running')",
+                (item_id,),
+            )
+            conn.commit()
+
+    def update_item_name_and_parent(self, item_id: str, new_name: str, new_parent_id: Optional[str] = None):
+        """Immediately reflect a local rename/move in SQLite."""
+        now = int(time.time())
+        with self._get_connection() as conn:
+            if new_parent_id is not None:
+                conn.execute(
+                    "UPDATE items SET name = ?, parent_id = ?, modified_time = ? WHERE id = ?",
+                    (new_name, new_parent_id, now, item_id),
+                )
+            else:
+                conn.execute(
+                    "UPDATE items SET name = ?, modified_time = ? WHERE id = ?",
+                    (new_name, now, item_id),
+                )
+            conn.commit()
+
+    def update_item_mtime(self, item_id: str, mtime: int):
+        with self._get_connection() as conn:
+            conn.execute("UPDATE items SET modified_time = ? WHERE id = ?", (int(mtime), item_id))
+            conn.commit()
+
+    def update_item_size(self, item_id: str, size: int):
+        with self._get_connection() as conn:
+            conn.execute("UPDATE items SET size = ?, modified_time = ? WHERE id = ?", (int(size), int(time.time()), item_id))
+            conn.commit()
+
+    def cleanup_stale_junk_items(self):
+        """Clean up orphaned local_* synthetic trash/lock items and failed local_* operations."""
+        with self._get_connection() as conn:
+            conn.execute(
+                "DELETE FROM items WHERE id LIKE 'local_%' AND ("
+                "name LIKE '.Trash-%' OR name LIKE '%.trashinfo%' OR name LIKE '.~lock.%' "
+                "OR name LIKE '.fuse_hidden%' OR parent_id IN ("
+                "SELECT id FROM items WHERE id LIKE 'local_%' AND (name LIKE '.Trash-%' OR name IN ('info', 'files'))"
+                "))"
+            )
+            conn.execute(
+                "UPDATE operations SET status = 'completed', error_message = 'Cleaned stale local op' "
+                "WHERE item_id LIKE 'local_%' AND op_type IN ('delete', 'rename') AND status IN ('pending', 'failed')"
+            )
             conn.commit()
 
     def replace_synthetic_id(self, old_id: str, new_id: str):

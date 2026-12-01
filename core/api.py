@@ -7,6 +7,7 @@ import os
 import json
 import time
 import random
+import threading
 import urllib.parse
 import urllib.request
 import urllib.error
@@ -141,7 +142,7 @@ class DriveAPI:
         fields = (
             "nextPageToken,newStartPageToken,"
             "changes(fileId,removed,time,driveId,"
-            "file(id,name,mimeType,parents,size,md5Checksum,modifiedTime,createdTime,trashed,starred,shared,driveId,webViewLink))"
+            "file(id,name,mimeType,parents,size,md5Checksum,modifiedTime,createdTime,trashed,starred,shared,driveId,webViewLink,thumbnailLink))"
         )
         params = {
             "pageToken": page_token,
@@ -157,7 +158,7 @@ class DriveAPI:
 
     # --- Listing & Search ---
     def list_files(self, q: str = "trashed = false", page_size: int = 100, page_token: Optional[str] = None) -> Dict[str, Any]:
-        fields = "nextPageToken,files(id,name,mimeType,parents,size,md5Checksum,modifiedTime,createdTime,trashed,starred,shared,driveId,webViewLink,capabilities)"
+        fields = "nextPageToken,files(id,name,mimeType,parents,size,md5Checksum,modifiedTime,createdTime,trashed,starred,shared,driveId,webViewLink,thumbnailLink,capabilities)"
         params = {
             "q": q,
             "pageSize": page_size,
@@ -195,51 +196,85 @@ class DriveAPI:
         return res.get("files", [])
 
     def get_file_metadata(self, file_id: str) -> Optional[Dict[str, Any]]:
-        fields = "id,name,mimeType,parents,size,md5Checksum,modifiedTime,createdTime,trashed,starred,shared,driveId,webViewLink"
+        fields = "id,name,mimeType,parents,size,md5Checksum,modifiedTime,createdTime,trashed,starred,shared,ownedByMe,driveId,webViewLink,thumbnailLink,capabilities"
         params = {"fields": fields, "supportsAllDrives": "true"}
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?{urllib.parse.urlencode(params)}"
         return self._request_json(url, timeout=10)
 
+    @staticmethod
+    def _is_rate_limit_http_error(code: int, err_body: str) -> bool:
+        if code in (429, 500, 502, 503, 504):
+            return True
+        if code == 403 and any(
+            k in err_body for k in ("rateLimitExceeded", "userRateLimitExceeded", "rateLimit", "RATE_LIMIT_EXCEEDED")
+        ):
+            return True
+        return False
+
+    @staticmethod
+    def _is_auth_http_error(code: int, err_body: str) -> bool:
+        if code == 401:
+            return True
+        if code == 403 and any(
+            k in err_body for k in ("authError", "invalidCredentials", "tokenExpired", "Invalid Credentials")
+        ):
+            return True
+        return False
+
     # --- Downloads & Exports ---
     def read_range(self, file_id: str, offset: int, length: int) -> bytes:
-        """Read a specific byte range of a file (Crucial for FUSE streaming)."""
+        """Read a specific byte range of a file (Crucial for FUSE streaming) with 403 rateLimit retry."""
         end_offset = offset + length - 1
-        url = f"{DRIVE_API_BASE}/files/{file_id}?alt=media&supportsAllDrives=true"
-        for attempt in range(3):
+        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?alt=media&supportsAllDrives=true"
+        max_attempts = 5
+        for attempt in range(max_attempts):
             headers = self._get_headers({"Range": f"bytes={offset}-{end_offset}"})
             req = urllib.request.Request(url, headers=headers)
             try:
-                with self._urlopen(req, timeout=20) as resp:
+                with self._urlopen(req, timeout=30) as resp:
                     return resp.read()
             except urllib.error.HTTPError as e:
                 if e.code == 416:
                     return b""
-                if e.code == 401 and attempt == 0:
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if self._is_auth_http_error(e.code, err_body) and attempt == 0:
                     self.auth_manager.refresh_access_token(self.account_id)
                     continue
-                if e.code in (429, 500, 502, 503) and attempt < 2:
-                    self._sleep_backoff(attempt)
+                if self._is_rate_limit_http_error(e.code, err_body) and attempt < max_attempts - 1:
+                    retry_after = e.headers.get("Retry-After") if e.headers else None
+                    if retry_after:
+                        self._sleep_backoff(attempt, retry_after=retry_after)
+                    else:
+                        # Responsive backoff for interactive FUSE streaming (0.6s, 1.5s, 3.0s, 6.0s + jitter)
+                        delay = min(0.6 * (2 ** attempt), 8.0) + random.uniform(0.1, 0.5)
+                        time.sleep(delay)
                     continue
                 print(f"[API] HTTP Error read_range {file_id} [{offset}-{end_offset}]: {e}")
                 return b""
             except Exception as e:
-                if attempt < 2:
-                    self._sleep_backoff(attempt)
+                if attempt < max_attempts - 1:
+                    delay = min(0.6 * (2 ** attempt), 6.0) + random.uniform(0.1, 0.4)
+                    time.sleep(delay)
                     continue
                 print(f"[API] Error read_range {file_id}: {e}")
                 return b""
         return b""
 
     def download_full_file(self, file_id: str, dest_path: str, progress_cb: Optional[Callable[[int, int], None]] = None) -> bool:
-        """Download entire file to local cache atomically with bounded memory (64 KiB chunks)."""
-        url = f"{DRIVE_API_BASE}/files/{file_id}?alt=media&supportsAllDrives=true"
-        tmp_dest = f"{dest_path}.tmp"
-        for attempt in range(3):
+        """Download entire file to local cache atomically with bounded memory (64 KiB chunks) and 403 rateLimit retry."""
+        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?alt=media&supportsAllDrives=true"
+        tmp_dest = f"{dest_path}.{threading.get_ident()}.tmp"
+        max_attempts = 4
+        for attempt in range(max_attempts):
             req = urllib.request.Request(url, headers=self._get_headers())
             try:
                 os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
                 downloaded = 0
-                with self._urlopen(req, timeout=60) as resp, open(tmp_dest, "wb") as f_out:
+                with self._urlopen(req, timeout=90) as resp, open(tmp_dest, "wb") as f_out:
                     total = int(resp.headers.get("Content-Length") or 0)
                     while True:
                         chunk = resp.read(64 * 1024)
@@ -249,25 +284,35 @@ class DriveAPI:
                         downloaded += len(chunk)
                         if progress_cb:
                             progress_cb(downloaded, total)
-                if os.path.exists(dest_path):
-                    os.remove(dest_path)
-                os.rename(tmp_dest, dest_path)
+                os.replace(tmp_dest, dest_path)
                 return True
             except urllib.error.HTTPError as e:
                 if os.path.exists(tmp_dest):
-                    os.remove(tmp_dest)
-                if e.code == 401 and attempt == 0:
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if self._is_auth_http_error(e.code, err_body) and attempt == 0:
                     self.auth_manager.refresh_access_token(self.account_id)
                     continue
-                if e.code in (429, 500, 502, 503) and attempt < 2:
-                    self._sleep_backoff(attempt)
+                if self._is_rate_limit_http_error(e.code, err_body) and attempt < max_attempts - 1:
+                    retry_after = e.headers.get("Retry-After") if e.headers else None
+                    self._sleep_backoff(attempt, retry_after=retry_after)
                     continue
                 print(f"[API] Error downloading file {file_id}: {e}")
                 return False
             except Exception as e:
                 if os.path.exists(tmp_dest):
-                    os.remove(tmp_dest)
-                if attempt < 2:
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
+                if attempt < max_attempts - 1:
                     self._sleep_backoff(attempt)
                     continue
                 print(f"[API] Error downloading file {file_id}: {e}")
@@ -278,8 +323,8 @@ class DriveAPI:
         """Export a native Google Workspace document (Docs/Sheets/Slides) to an offline format (.odt/.docx/etc.)."""
         params = {"mimeType": export_mime}
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}/export?{urllib.parse.urlencode(params)}"
-        tmp_dest = f"{dest_path}.tmp"
-        for attempt in range(3):
+        tmp_dest = f"{dest_path}.{threading.get_ident()}.tmp"
+        for attempt in range(4):
             req = urllib.request.Request(url, headers=self._get_headers())
             try:
                 os.makedirs(os.path.dirname(dest_path) or ".", exist_ok=True)
@@ -289,24 +334,33 @@ class DriveAPI:
                         if not chunk:
                             break
                         f_out.write(chunk)
-                if os.path.exists(dest_path):
-                    os.remove(dest_path)
-                os.rename(tmp_dest, dest_path)
+                os.replace(tmp_dest, dest_path)
                 return True
             except urllib.error.HTTPError as e:
                 if os.path.exists(tmp_dest):
-                    os.remove(tmp_dest)
-                if e.code == 401 and attempt == 0:
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
+                err_body = ""
+                try:
+                    err_body = e.read().decode("utf-8", errors="ignore")
+                except Exception:
+                    pass
+                if self._is_auth_http_error(e.code, err_body) and attempt == 0:
                     self.auth_manager.refresh_access_token(self.account_id)
                     continue
-                if e.code in (429, 500, 502, 503) and attempt < 2:
+                if self._is_rate_limit_http_error(e.code, err_body) and attempt < 3:
                     self._sleep_backoff(attempt)
                     continue
                 print(f"[API] Error exporting Google Doc {file_id} as {export_mime}: {e}")
                 return False
             except Exception as e:
                 if os.path.exists(tmp_dest):
-                    os.remove(tmp_dest)
+                    try:
+                        os.remove(tmp_dest)
+                    except OSError:
+                        pass
                 print(f"[API] Error exporting Google Doc {file_id}: {e}")
                 return False
         return False
@@ -453,16 +507,46 @@ class DriveAPI:
         }
         return self._request_json(url, method="POST", payload=payload, timeout=15)
 
-    def trash_file(self, file_id: str) -> bool:
-        """Safely move a file or folder to Google Drive Trash (reversible)."""
-        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?supportsAllDrives=true"
-        res = self._request_json(url, method="PATCH", payload={"trashed": True}, timeout=12)
+    def remove_parent(self, file_id: str, parent_id: str) -> bool:
+        """Remove a shared item from a My Drive parent folder (used when ownedByMe=false and canTrash=false)."""
+        if not parent_id:
+            return False
+        params = {
+            "removeParents": parent_id,
+            "supportsAllDrives": "true",
+        }
+        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?{urllib.parse.urlencode(params)}"
+        res = self._request_json(url, method="PATCH", payload={}, timeout=12)
         return res is not None
 
-    def delete_file(self, file_id: str, permanent: bool = False) -> bool:
-        """Delete a file; defaults to safe Trash unless permanent=True."""
+    def trash_file(self, file_id: str, parent_id: Optional[str] = None) -> bool:
+        """Safely move a file or folder to Google Drive Trash (or remove from My Drive if shared and not owned)."""
+        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?supportsAllDrives=true"
+        res = self._request_json(url, method="PATCH", payload={"trashed": True}, timeout=12)
+        if res is not None:
+            return True
+
+        # Fallback for shared items (ownedByMe=false, canTrash=false, canRemoveMyDriveParent=true)
+        meta = self.get_file_metadata(file_id)
+        if not meta:
+            return False
+        if meta.get("trashed"):
+            return True
+        caps = meta.get("capabilities") or {}
+        parents = meta.get("parents") or []
+        if caps.get("canRemoveMyDriveParent") or (not meta.get("ownedByMe", True) and parents):
+            target_parent = parents[0] if parents else (parent_id or "root")
+            if self.remove_parent(file_id, target_parent):
+                print(f"[API] Item compartilhado {file_id} removido de Meu Drive (removeParents={target_parent}).")
+                return True
+            if parent_id and parent_id != target_parent and self.remove_parent(file_id, parent_id):
+                return True
+        return False
+
+    def delete_file(self, file_id: str, permanent: bool = False, parent_id: Optional[str] = None) -> bool:
+        """Delete a file; defaults to safe Trash (or removeParents for shared items) unless permanent=True."""
         if not permanent:
-            return self.trash_file(file_id)
+            return self.trash_file(file_id, parent_id=parent_id)
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?supportsAllDrives=true"
         req = urllib.request.Request(url, headers=self._get_headers(), method="DELETE")
         try:
@@ -475,4 +559,24 @@ class DriveAPI:
     def rename_file(self, file_id: str, new_name: str) -> bool:
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?supportsAllDrives=true"
         res = self._request_json(url, method="PATCH", payload={"name": new_name}, timeout=12)
+        return res is not None
+
+    def move_file(
+        self,
+        file_id: str,
+        new_name: Optional[str] = None,
+        add_parent: Optional[str] = None,
+        remove_parent: Optional[str] = None,
+    ) -> bool:
+        """Rename and/or move a file or folder between parent directories on Google Drive."""
+        params: Dict[str, str] = {"supportsAllDrives": "true"}
+        if add_parent:
+            params["addParents"] = add_parent
+        if remove_parent:
+            params["removeParents"] = remove_parent
+        payload: Dict[str, Any] = {}
+        if new_name:
+            payload["name"] = new_name
+        url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?{urllib.parse.urlencode(params)}"
+        res = self._request_json(url, method="PATCH", payload=payload, timeout=12)
         return res is not None

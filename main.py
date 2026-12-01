@@ -227,7 +227,7 @@ class GoogleDriveDaemon:
                 cache = CacheManager(
                     db=self.db,
                     api=api,
-                    chunk_size_mb=self.config.get("chunk_size_mb", 16),
+                    chunk_size_mb=self.config.get("chunk_size_mb", 4),
                     max_cache_size_gb=self.config.get("max_cache_size_gb", 10),
                     cache_dir=acc_cache_dir
                 )

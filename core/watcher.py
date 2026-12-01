@@ -209,23 +209,51 @@ class SyncWorker(threading.Thread):
                             success = True
 
             elif op_type == "delete":
-                # Safe Trash on Google Drive (reversible!)
-                success = self.api.delete_file(item_id, permanent=False)
-                if success:
-                    self.db.mark_item_trashed(item_id, True)
-                    if self.cache:
-                        self.cache.invalidate_item_cache(item_id)
-                    self.db.log_activity(self.account_id, "DELETE", item_id or "", target or item_id or "", "Movido para a Lixeira do Google Drive")
+                if not item_id or str(item_id).startswith("local_"):
+                    if item_id:
+                        self.db.delete_synthetic_item(item_id)
+                    success = True
+                else:
+                    # Safe Trash on Google Drive (or removeParents for shared items not owned by user)
+                    success = self.api.delete_file(item_id, permanent=False, parent_id=source)
+                    if success:
+                        self.db.mark_tree_trashed(item_id, True)
+                        if self.cache:
+                            self.cache.invalidate_item_cache(item_id)
+                        self.db.log_activity(self.account_id, "DELETE", item_id or "", target or item_id or "", "Movido para a Lixeira do Google Drive")
+                    else:
+                        # Revert optimistic local trash if Drive rejected the delete (e.g., read-only shared child)
+                        self.db.mark_tree_trashed(item_id, False)
 
             elif op_type == "rename":
-                new_name = target
-                if new_name:
-                    success = self.api.rename_file(item_id, new_name)
-                    if success:
-                        with self.db._get_connection() as conn:
-                            conn.execute("UPDATE items SET name = ? WHERE id = ?", (new_name, item_id))
-                            conn.commit()
-                        self.db.log_activity(self.account_id, "RENAME", item_id or "", new_name, f"Renomeado de {source or '?'}")
+                if not item_id or str(item_id).startswith("local_"):
+                    success = True
+                else:
+                    new_name = target
+                    old_parent = None
+                    new_parent = None
+                    if source and source.startswith("move:"):
+                        parts = source[5:].split("->", 1)
+                        if len(parts) == 2:
+                            old_parent, new_parent = parts[0] or None, parts[1] or None
+
+                    if old_parent or new_parent:
+                        success = self.api.move_file(
+                            item_id,
+                            new_name=new_name,
+                            add_parent=new_parent,
+                            remove_parent=old_parent,
+                        )
+                        if success:
+                            self.db.update_item_name_and_parent(item_id, new_name or "", new_parent)
+                            self.db.log_activity(self.account_id, "RENAME", item_id or "", new_name or "", "Movido/renomeado no Google Drive")
+                    elif new_name:
+                        success = self.api.rename_file(item_id, new_name)
+                        if success:
+                            with self.db._get_connection() as conn:
+                                conn.execute("UPDATE items SET name = ? WHERE id = ?", (new_name, item_id))
+                                conn.commit()
+                            self.db.log_activity(self.account_id, "RENAME", item_id or "", new_name, f"Renomeado de {source or '?'}")
 
             elif op_type == "mkdir":
                 dir_name = target
@@ -373,6 +401,7 @@ class SyncWorker(threading.Thread):
                 "is_shared": 1 if (mark_shared or f.get("shared")) else 0,
                 "drive_id": f.get("driveId", ""),
                 "is_starred": 1 if f.get("starred") else 0,
+                "thumbnail_link": f.get("thumbnailLink", ""),
             })
         if batch:
             self.db.upsert_items_batch(batch)
