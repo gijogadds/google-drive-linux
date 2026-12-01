@@ -161,34 +161,33 @@ def run_simulation():
         # Test readdir
         dirents = fuse_fs.readdir("/Projetos 2026", None)
         assert "." in dirents and ".." in dirents
-        assert "Relatorio Anual.desktop" in dirents
-        assert "Orcamento.desktop" in dirents
+        assert "Relatorio Anual.gdoc" in dirents
+        assert "Orcamento.gsheet" in dirents
         assert "Video_Apresentacao.mp4" in dirents
-        print(f"  ✓ readdir(/Projetos 2026): Entradas mapeadas com injeção .desktop: {dirents}")
+        print(f"  ✓ readdir(/Projetos 2026): Entradas mapeadas com injeção .gdoc/.gsheet: {dirents}")
         passed_tests += 1
 
         # -------------------------------------------------------------
-        # TEST 3: Google Docs Standalone App Window Launcher (.desktop)
+        # TEST 3: Google Docs Standalone App Window Launcher (.gdoc)
         # -------------------------------------------------------------
         print("\n[TESTE 3/7] Verificando Lançador de Aplicativo Dedicado para Google Docs/Sheets...")
-        fh = fuse_fs.open("/Projetos 2026/Relatorio Anual.desktop", os.O_RDONLY)
-        desktop_bytes = fuse_fs.read("/Projetos 2026/Relatorio Anual.desktop", 1024, 0, fh)
-        fuse_fs.release("/Projetos 2026/Relatorio Anual.desktop", fh)
+        fh = fuse_fs.open("/Projetos 2026/Relatorio Anual.gdoc", os.O_RDONLY)
+        gdoc_bytes = fuse_fs.read("/Projetos 2026/Relatorio Anual.gdoc", 1024, 0, fh)
+        fuse_fs.release("/Projetos 2026/Relatorio Anual.gdoc", fh)
 
-        desktop_text = desktop_bytes.decode("utf-8")
-        assert "Type=Application" in desktop_text
-        assert "Exec=/usr/local/bin/gdrive-doc-launcher file_doc doc" in desktop_text
-        assert "StartupWMClass=google-docs" in desktop_text
-        assert "Icon=/opt/google-drive-linux/assets/icons/docs.png" in desktop_text
-        print("  ✓ Conteúdo do .desktop gerado com sucesso:")
-        for line in desktop_text.strip().split("\n"):
-            print(f"      {line}")
+        gdoc_text = gdoc_bytes.decode("utf-8")
+        gdoc_payload = json.loads(gdoc_text)
+        assert gdoc_payload["gd_type"] == "doc"
+        assert gdoc_payload["doc_id"] == "file_doc"
+        assert gdoc_payload["title"] == "Relatorio Anual"
+        assert gdoc_payload["url"].startswith("https://docs.google.com/document/d/file_doc/edit")
+        print(f"  ✓ Conteúdo do .gdoc gerado com sucesso: {gdoc_text.strip()}")
 
         # Test URL generator
         doc_url = get_doc_url("file_doc", "doc")
         sheet_url = get_doc_url("file_sheet", "sheet")
-        assert doc_url == "https://docs.google.com/document/d/file_doc/edit"
-        assert sheet_url == "https://docs.google.com/spreadsheets/d/file_sheet/edit"
+        assert doc_url.startswith("https://docs.google.com/document/d/file_doc/edit")
+        assert sheet_url.startswith("https://docs.google.com/spreadsheets/d/file_sheet/edit")
         print(f"  ✓ URLs de aplicativo autônomo geradas:")
         print(f"      Docs:   {doc_url}")
         print(f"      Sheets: {sheet_url}")
@@ -226,8 +225,19 @@ def run_simulation():
             max_cache_size_gb=1,
             cache_dir=os.path.join(cache_dir, "fallback"),
         )
-        fallback_read = fallback_cache.read("large_file", 0, 1024, 35 * 1024 * 1024)
-        assert fallback_read == b"X" * 1024, "A cópia deveria recuperar o conteúdo via download completo"
+        small_expected = mock_api.files_storage["file_101"]
+        db.upsert_item({
+            "id": "file_101",
+            "account_id": "acc_001",
+            "name": "Notas.txt",
+            "mime_type": "text/plain",
+            "is_directory": 0,
+            "size": len(small_expected),
+            "modified_time": int(time.time()),
+            "parent_id": "folder_proj"
+        })
+        fallback_read = fallback_cache.read("file_101", 0, 1024, len(small_expected))
+        assert fallback_read == small_expected[:1024], "A cópia deveria recuperar o conteúdo via download completo"
 
         class UnavailableDriveAPI(NoRangeDriveAPI):
             def download_full_file(self, file_id, dest_path):

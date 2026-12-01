@@ -193,10 +193,10 @@ class UbuntuCompatibilityAuditor:
             "parent_id": "root"
         })
         entries = fuse_engine.readdir("/", 0)
-        has_desktop = "Documento Teste.desktop" in entries
+        has_gdoc = "Documento Teste.gdoc" in entries
         self.record(
-            "Injeção Virtual de Atalhos PWA (.desktop) para Google Workspace",
-            has_desktop,
+            "Injeção Virtual de Atalhos (.gdoc/.gsheet) para Google Workspace",
+            has_gdoc,
             f"Entradas geradas pelo VFS: {entries}"
         )
 
