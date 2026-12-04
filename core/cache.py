@@ -7,6 +7,7 @@ import os
 import time
 import shutil
 import threading
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from core.config import CACHE_DIR, ensure_directories
@@ -14,7 +15,7 @@ from core.docs_converter import is_google_workspace_doc, export_document_offline
 
 
 class CacheManager:
-    def __init__(self, db, api, chunk_size_mb: int = 4, max_cache_size_gb: int = 10, cache_dir: Optional[str] = None):
+    def __init__(self, db, api, chunk_size_mb: int = 16, max_cache_size_gb: int = 10, cache_dir: Optional[str] = None, mem_cache_mb: int = 64):
         ensure_directories()
         self.db = db
         self.api = api
@@ -27,10 +28,45 @@ class CacheManager:
         self._chunk_locks = {}
         self._item_locks_guard = threading.Lock()
         self._item_locks = {}
+        # Hot in-memory LRU chunk buffer (eliminates 32x disk reads + SQLite writes per 4-16 MB chunk during video playback)
+        self._mem_cache: OrderedDict = OrderedDict()
+        self._mem_cache_bytes = 0
+        self._mem_cache_max_bytes = max(8, int(mem_cache_mb)) * 1024 * 1024
+        self._mem_cache_lock = threading.Lock()
+        self._last_access_written: dict = {}
         self._prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="CachePrefetch")
         self._prefetch_inflight = set()
         self._prefetch_guard = threading.Lock()
         os.makedirs(self.cache_dir, exist_ok=True)
+
+    def _mem_get(self, item_id: str, chunk_index: int) -> Optional[bytes]:
+        key = (item_id, chunk_index)
+        with self._mem_cache_lock:
+            data = self._mem_cache.get(key)
+            if data is not None:
+                self._mem_cache.move_to_end(key)
+            return data
+
+    def _mem_put(self, item_id: str, chunk_index: int, data: bytes):
+        if not data or len(data) > self._mem_cache_max_bytes:
+            return
+        key = (item_id, chunk_index)
+        with self._mem_cache_lock:
+            old = self._mem_cache.pop(key, None)
+            if old is not None:
+                self._mem_cache_bytes -= len(old)
+            self._mem_cache[key] = data
+            self._mem_cache_bytes += len(data)
+            while self._mem_cache_bytes > self._mem_cache_max_bytes and self._mem_cache:
+                _, evicted = self._mem_cache.popitem(last=False)
+                self._mem_cache_bytes -= len(evicted)
+
+    def _mem_invalidate_item(self, item_id: str):
+        with self._mem_cache_lock:
+            for k in [k for k in self._mem_cache if k[0] == item_id]:
+                evicted = self._mem_cache.pop(k, None)
+                if evicted is not None:
+                    self._mem_cache_bytes -= len(evicted)
 
     def _get_item_lock(self, item_id: str) -> threading.RLock:
         with self._item_locks_guard:
@@ -97,6 +133,7 @@ class CacheManager:
     def invalidate_item_cache(self, item_id: str):
         """Purge all cached chunks and full copy for an item when its cloud content changes."""
         with self._get_item_lock(item_id):
+            self._mem_invalidate_item(item_id)
             item_dir = os.path.join(self.cache_dir, item_id)
             if os.path.isdir(item_dir):
                 try:
@@ -162,9 +199,10 @@ class CacheManager:
             if remaining <= 0:
                 break
 
-        # Schedule background read-ahead for chunk (end_chunk + 1)
-        if (end_chunk + 1) * self.chunk_size < total_size:
-            self._schedule_prefetch(item_id, end_chunk + 1, total_size)
+        # Schedule background read-ahead for chunks (end_chunk + 1) and (end_chunk + 2)
+        for ahead in (1, 2):
+            if (end_chunk + ahead) * self.chunk_size < total_size:
+                self._schedule_prefetch(item_id, end_chunk + ahead, total_size)
 
         return bytes(result)
 
@@ -173,10 +211,19 @@ class CacheManager:
         if chunk_len <= 0:
             return b""
 
+        # Fast path: serve hot chunk directly from in-memory LRU cache (0 disk I/O, 0 SQLite writes!)
+        mem_data = self._mem_get(item_id, chunk_index)
+        if mem_data is not None and len(mem_data) == chunk_len:
+            return mem_data
+
         chunk_path = self._get_chunk_path(item_id, chunk_index)
         chunk_lock = self._get_chunk_lock(item_id, chunk_index)
 
         with chunk_lock:
+            mem_data = self._mem_get(item_id, chunk_index)
+            if mem_data is not None and len(mem_data) == chunk_len:
+                return mem_data
+
             now = int(time.time())
 
             if os.path.exists(chunk_path):
@@ -184,12 +231,22 @@ class CacheManager:
                     with open(chunk_path, "rb") as f:
                         data = f.read()
                     if len(data) == chunk_len:
-                        with self.db._get_connection() as conn:
-                            conn.execute(
-                                "UPDATE cache_blocks SET last_access = ? WHERE item_id = ? AND chunk_index = ?",
-                                (now, item_id, chunk_index),
-                            )
-                            conn.commit()
+                        self._mem_put(item_id, chunk_index, data)
+                        # Throttle SQLite last_access updates to at most once per 60s per chunk
+                        la_key = (item_id, chunk_index)
+                        if now - self._last_access_written.get(la_key, 0) >= 60:
+                            self._last_access_written[la_key] = now
+                            if len(self._last_access_written) > 4096:
+                                self._last_access_written.clear()
+                            try:
+                                with self.db._get_connection() as conn:
+                                    conn.execute(
+                                        "UPDATE cache_blocks SET last_access = ? WHERE item_id = ? AND chunk_index = ?",
+                                        (now, item_id, chunk_index),
+                                    )
+                                    conn.commit()
+                            except Exception:
+                                pass
                         return data
                 except OSError:
                     pass
@@ -235,6 +292,8 @@ class CacheManager:
                 """, (item_id, chunk_index, chunk_offset, len(data), now, now))
                 conn.commit()
 
+            self._mem_put(item_id, chunk_index, data)
+            self._last_access_written[(item_id, chunk_index)] = now
             self.enforce_quota_if_needed()
             return data
 
@@ -279,6 +338,7 @@ class CacheManager:
     def unpin_file(self, item_id: str):
         """Unpin file and free full local cached copy."""
         with self._get_item_lock(item_id):
+            self._mem_invalidate_item(item_id)
             item = self.db.get_item(item_id)
             lp = item.get("local_cache_path") if item else None
             if lp and os.path.exists(lp):
@@ -298,6 +358,7 @@ class CacheManager:
     def write_direct(self, item_id: str, data: bytes) -> str:
         """Write modified file directly to full cache atomically and mark dirty for sync worker."""
         with self._get_item_lock(item_id):
+            self._mem_invalidate_item(item_id)
             item_dir = self._get_item_dir(item_id)
             full_path = os.path.join(item_dir, "full.bin")
             tmp_path = f"{full_path}.{threading.get_ident()}.tmp"

@@ -40,13 +40,17 @@ class AccountRateLimiter:
         self.cooldown_until = 0.0
         self._lock = threading.Lock()
 
-    def acquire(self):
+    def acquire(self, interactive: bool = False):
         while True:
             wait_sec = 0.0
             with self._lock:
                 now = time.monotonic()
                 if now < self.cooldown_until:
-                    wait_sec = self.cooldown_until - now
+                    rem = self.cooldown_until - now
+                    # Never let background SyncWorker 30s cooldowns freeze interactive FUSE video streaming
+                    if interactive and rem > 1.5:
+                        return
+                    wait_sec = rem
                 else:
                     elapsed = now - self.last_refill
                     if elapsed > 0:
@@ -195,7 +199,7 @@ class DriveAPI:
         return urllib.request.build_opener()
 
     def _urlopen(self, req: urllib.request.Request, timeout: int = 20):
-        self._rate_limiter.acquire()
+        self._rate_limiter.acquire(interactive=req.has_header("Range"))
         if self._http_pool is not None:
             method = req.get_method()
             headers = dict(req.header_items())
@@ -447,12 +451,12 @@ class DriveAPI:
         """Read a specific byte range of a file (Crucial for FUSE streaming) with 403 rateLimit retry."""
         end_offset = offset + length - 1
         url = f"{DRIVE_API_BASE}/files/{urllib.parse.quote(file_id)}?alt=media&supportsAllDrives=true"
-        max_attempts = 5
+        max_attempts = 6
         for attempt in range(max_attempts):
             headers = self._get_headers({"Range": f"bytes={offset}-{end_offset}"})
             req = urllib.request.Request(url, headers=headers)
             try:
-                with self._urlopen(req, timeout=30) as resp:
+                with self._urlopen(req, timeout=45) as resp:
                     data = resp.read()
                     self._download_throttle.consume(len(data))
                     return data

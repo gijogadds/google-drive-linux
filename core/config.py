@@ -68,7 +68,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "cache_dir": CACHE_DIR,
     "sync_mode": "stream",  # 'stream' (on-demand) or 'mirror' (offline sync)
     "max_cache_size_gb": 10,
-    "chunk_size_mb": 4,
+    "chunk_size_mb": 16,
     "upload_bandwidth_kbps": 0,    # 0 = unlimited
     "download_bandwidth_kbps": 0,  # 0 = unlimited
     "auto_update": True,
