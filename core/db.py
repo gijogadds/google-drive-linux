@@ -3,6 +3,7 @@ Google Drive for Linux - SQLite Metadata & Sync State Database
 Replicates the architecture found in Google Drive's internal metadata_sqlite_db.
 """
 import atexit
+import queue
 import sqlite3
 import contextlib
 import threading
@@ -34,51 +35,90 @@ atexit.register(_close_all_tracked_dbs)
 
 
 class MetadataDB:
+    MAX_THREAD_CONNS = 12
+    MAX_SHARED_POOL_CONNS = 8
+
     def __init__(self, db_path: str = METADATA_DB_PATH):
         ensure_directories()
         self.db_path = db_path
         self._local = threading.local()
         self._tracked_conns: Dict[int, sqlite3.Connection] = {}
+        self._tracked_last_used: Dict[int, float] = {}
+        self._tracked_in_use: Dict[int, int] = {}
         self._tracked_lock = threading.Lock()
+        self._shared_pool: queue.LifoQueue = queue.LifoQueue(maxsize=self.MAX_SHARED_POOL_CONNS)
         with _ALL_DB_LOCK:
             _ALL_DB_INSTANCES.append(weakref.ref(self))
         self._init_db()
 
-    def _prune_dead_thread_conns(self):
-        """Close and remove tracked SQLite connections belonging to threads that have exited."""
-        alive_ids = {t.ident for t in threading.enumerate() if t.ident is not None}
-        with self._tracked_lock:
-            dead_ids = [tid for tid in self._tracked_conns if tid not in alive_ids]
-            for tid in dead_ids:
-                c = self._tracked_conns.pop(tid, None)
-                if c is not None:
-                    try:
-                        c.close()
-                    except Exception:
-                        pass
-
-    def _get_thread_conn(self) -> sqlite3.Connection:
-        conn = getattr(self._local, "conn", None)
-        if conn is not None:
-            try:
-                conn.in_transaction
-                return conn
-            except sqlite3.ProgrammingError:
-                self._local.conn = None
-
-        if len(self._tracked_conns) > 16:
-            self._prune_dead_thread_conns()
-
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+    def _open_new_conn(self, check_same_thread: bool = True) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=check_same_thread)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA busy_timeout=30000;")
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=NORMAL;")
         conn.execute("PRAGMA foreign_keys=ON;")
         conn.execute("PRAGMA temp_store=MEMORY;")
-        conn.execute("PRAGMA cache_size=-8000;")
-        self._local.conn = conn
+        conn.execute("PRAGMA cache_size=-4000;")
+        return conn
+
+    def _prune_dead_thread_conns(self):
+        """Close and remove tracked SQLite connections for exited threads and enforce LRU cap."""
+        alive_ids = {
+            t.ident for t in threading.enumerate()
+            if t.ident is not None and not isinstance(t, threading._DummyThread)
+        }
+        with self._tracked_lock:
+            dead_ids = [
+                tid for tid in list(self._tracked_conns.keys())
+                if tid not in alive_ids and self._tracked_in_use.get(tid, 0) <= 0
+            ]
+            for tid in dead_ids:
+                c = self._tracked_conns.pop(tid, None)
+                self._tracked_last_used.pop(tid, None)
+                self._tracked_in_use.pop(tid, None)
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+
+            # Enforce hard upper bound on idle connections via LRU eviction
+            if len(self._tracked_conns) > self.MAX_THREAD_CONNS:
+                idle_tids = sorted(
+                    (tid for tid in self._tracked_conns if self._tracked_in_use.get(tid, 0) <= 0),
+                    key=lambda tid: self._tracked_last_used.get(tid, 0.0),
+                )
+                excess = len(self._tracked_conns) - self.MAX_THREAD_CONNS
+                for tid in idle_tids[:excess]:
+                    c = self._tracked_conns.pop(tid, None)
+                    self._tracked_last_used.pop(tid, None)
+                    self._tracked_in_use.pop(tid, None)
+                    if c is not None:
+                        try:
+                            c.close()
+                        except Exception:
+                            pass
+
+    def _get_thread_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
         tid = threading.get_ident()
+        if conn is not None:
+            try:
+                conn.in_transaction
+                with self._tracked_lock:
+                    if tid in self._tracked_conns and self._tracked_conns[tid] is conn:
+                        self._tracked_last_used[tid] = time.monotonic()
+                        return conn
+            except sqlite3.ProgrammingError:
+                pass
+            self._local.conn = None
+
+        if len(self._tracked_conns) >= self.MAX_THREAD_CONNS:
+            self._prune_dead_thread_conns()
+
+        conn = self._open_new_conn(check_same_thread=True)
+        self._local.conn = conn
         with self._tracked_lock:
             old_conn = self._tracked_conns.get(tid)
             if old_conn is not None and old_conn is not conn:
@@ -87,13 +127,38 @@ class MetadataDB:
                 except Exception:
                     pass
             self._tracked_conns[tid] = conn
+            self._tracked_last_used[tid] = time.monotonic()
         return conn
+
+    def _checkout_shared_conn(self) -> sqlite3.Connection:
+        """Borrow a pooled SQLite connection for C/libfuse _DummyThread workers (prevents FD/RAM leaks)."""
+        while True:
+            try:
+                conn = self._shared_pool.get_nowait()
+            except queue.Empty:
+                return self._open_new_conn(check_same_thread=False)
+            try:
+                conn.in_transaction
+                return conn
+            except sqlite3.ProgrammingError:
+                continue
+
+    def _return_shared_conn(self, conn: sqlite3.Connection):
+        try:
+            self._shared_pool.put_nowait(conn)
+        except queue.Full:
+            try:
+                conn.close()
+            except Exception:
+                pass
 
     def close_thread_connection(self):
         conn = getattr(self._local, "conn", None)
         tid = threading.get_ident()
         with self._tracked_lock:
             tracked = self._tracked_conns.pop(tid, None)
+            self._tracked_last_used.pop(tid, None)
+            self._tracked_in_use.pop(tid, None)
         for c in {conn, tracked}:
             if c is not None:
                 try:
@@ -110,6 +175,17 @@ class MetadataDB:
                 except Exception:
                     pass
             self._tracked_conns.clear()
+            self._tracked_last_used.clear()
+            self._tracked_in_use.clear()
+        while True:
+            try:
+                c = self._shared_pool.get_nowait()
+                try:
+                    c.close()
+                except Exception:
+                    pass
+            except queue.Empty:
+                break
         self._local.conn = None
 
     def __del__(self):
@@ -120,7 +196,46 @@ class MetadataDB:
 
     @contextlib.contextmanager
     def _get_connection(self):
+        # C-level pthreads (e.g. libfuse workers) appear as _DummyThread and are never removed
+        # from threading._active on exit; use the bounded shared pool so FDs/RAM never leak.
+        if isinstance(threading.current_thread(), threading._DummyThread):
+            depth = getattr(self._local, "shared_depth", 0)
+            if depth > 0 and getattr(self._local, "shared_conn", None) is not None:
+                conn = self._local.shared_conn
+                self._local.shared_depth = depth + 1
+                try:
+                    yield conn
+                except Exception:
+                    try:
+                        conn.rollback()
+                    except Exception:
+                        pass
+                    raise
+                finally:
+                    self._local.shared_depth = depth
+                return
+
+            conn = self._checkout_shared_conn()
+            self._local.shared_conn = conn
+            self._local.shared_depth = 1
+            try:
+                yield conn
+            except Exception:
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+                raise
+            finally:
+                self._local.shared_depth = 0
+                self._local.shared_conn = None
+                self._return_shared_conn(conn)
+            return
+
+        tid = threading.get_ident()
         conn = self._get_thread_conn()
+        with self._tracked_lock:
+            self._tracked_in_use[tid] = self._tracked_in_use.get(tid, 0) + 1
         try:
             yield conn
         except Exception:
@@ -129,6 +244,14 @@ class MetadataDB:
             except Exception:
                 pass
             raise
+        finally:
+            with self._tracked_lock:
+                cur = self._tracked_in_use.get(tid, 1) - 1
+                if cur <= 0:
+                    self._tracked_in_use.pop(tid, None)
+                else:
+                    self._tracked_in_use[tid] = cur
+                self._tracked_last_used[tid] = time.monotonic()
 
     def _init_db(self):
         with self._get_connection() as conn:

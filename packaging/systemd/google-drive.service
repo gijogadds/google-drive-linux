@@ -10,6 +10,7 @@ ExecStart=/opt/google-drive-linux/main.py --daemon
 ExecStopPost=-/usr/bin/python3 -c "import sys; sys.path.insert(0, '/opt/google-drive-linux'); from core.config import get_all_configured_mount_points, unmount_fuse_path; [unmount_fuse_path(mp) for mp in get_all_configured_mount_points()]"
 Restart=on-failure
 RestartSec=5s
+LimitNOFILE=65536
 Environment=PYTHONUNBUFFERED=1
 PassEnvironment=DISPLAY WAYLAND_DISPLAY XDG_RUNTIME_DIR DBUS_SESSION_BUS_ADDRESS
 

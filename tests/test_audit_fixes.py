@@ -220,6 +220,18 @@ class TestAuditFixes(unittest.TestCase):
         bad_call = srv.handle_request({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "read_drive_file", "arguments": None}})
         self.assertIn("error", bad_call)
 
+    def test_db_dummy_thread_fuse_pool_does_not_leak_fds(self):
+        # Simulate C/libfuse _DummyThread workers calling into MetadataDB repeatedly (including nested calls)
+        fake_dummy = threading._DummyThread()
+        with patch("core.db.threading.current_thread", return_value=fake_dummy):
+            for _ in range(100):
+                # search_items() performs nested _get_connection() via get_relative_path()
+                self.db.search_items("anything", limit=5)
+                self.db.get_accounts()
+        # Shared pool must stay bounded (<= MAX_SHARED_POOL_CONNS) and tracked thread conns must not grow
+        self.assertLessEqual(self.db._shared_pool.qsize(), self.db.MAX_SHARED_POOL_CONNS)
+        self.assertLessEqual(len(self.db._tracked_conns), 2)
+
     def test_omaha_updater_none_sha256_and_empty_app_safe(self):
         upd = OmahaUpdater()
         self.assertFalse(upd.download_and_extract_assets("https://example.com/a.crx", None, self.tmpdir.name))
