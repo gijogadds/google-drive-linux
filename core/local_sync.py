@@ -7,10 +7,13 @@ Synchronizes any real local directory with a Google Drive folder in:
 Includes external-drive disconnect protection, empty-root guard, .gitignore rules,
 Google Docs offline export (.odt/.docx), and OS Trash safety for remote deletions.
 """
+import ctypes
+import ctypes.util
 import os
+import select
 import time
 import threading
-from typing import Dict, Any, Optional, Set
+from typing import Dict, Any, Optional, Set, List
 
 from core.db import MetadataDB
 from core.api import DriveAPI
@@ -24,8 +27,126 @@ from core.conflicts import (
 from core.docs_converter import is_google_workspace_doc, export_document_offline
 
 
+# Linux inotify constants (zero external dependencies)
+_IN_CLOSE_WRITE = 0x00000008
+_IN_MOVED_FROM = 0x00000040
+_IN_MOVED_TO = 0x00000080
+_IN_CREATE = 0x00000100
+_IN_DELETE = 0x00000200
+_IN_NONBLOCK = 0x00000800
+_IN_CLOEXEC = 0x00080000
+_WATCH_MASK = _IN_CLOSE_WRITE | _IN_MOVED_FROM | _IN_MOVED_TO | _IN_CREATE | _IN_DELETE
+
+
+class LinuxInotifyWatcher:
+    """Zero-dependency Linux inotify watcher using libc via ctypes, with graceful fallback."""
+
+    def __init__(self, on_change_event: threading.Event, max_watches: int = 512):
+        self.on_change_event = on_change_event
+        self.max_watches = max_watches
+        self._libc = None
+        self._fd = -1
+        self._watched_paths: Dict[str, int] = {}
+        self._running = False
+        self._thread: Optional[threading.Thread] = None
+        self._init_libc()
+
+    def _init_libc(self):
+        try:
+            libc_name = ctypes.util.find_library("c") or "libc.so.6"
+            libc = ctypes.CDLL(libc_name, use_errno=True)
+            if not hasattr(libc, "inotify_init1") or not hasattr(libc, "inotify_add_watch"):
+                return
+            libc.inotify_init1.argtypes = [ctypes.c_int]
+            libc.inotify_init1.restype = ctypes.c_int
+            libc.inotify_add_watch.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+            libc.inotify_add_watch.restype = ctypes.c_int
+            fd = libc.inotify_init1(_IN_NONBLOCK | _IN_CLOEXEC)
+            if fd >= 0:
+                self._libc = libc
+                self._fd = fd
+        except Exception:
+            self._libc = None
+            self._fd = -1
+
+    @property
+    def available(self) -> bool:
+        return self._fd >= 0 and self._libc is not None
+
+    def sync_watches(self, root_paths: List[str]):
+        """Ensure root directories and their subdirectories are watched via inotify, pruning stale watches."""
+        if not self.available:
+            return
+        desired: set = set()
+        for root in root_paths:
+            if not root or not os.path.isdir(root):
+                continue
+            for dirpath, _dirnames, _ in os.walk(root):
+                desired.add(dirpath)
+                if len(desired) >= self.max_watches:
+                    break
+
+        # Remove watches for deleted or unconfigured directories
+        for stale in list(self._watched_paths.keys()):
+            if stale not in desired:
+                wd = self._watched_paths.pop(stale, -1)
+                if wd >= 0:
+                    try:
+                        self._libc.inotify_rm_watch(self._fd, wd)
+                    except Exception:
+                        pass
+
+        for dirpath in desired:
+            if len(self._watched_paths) >= self.max_watches:
+                break
+            if dirpath not in self._watched_paths:
+                try:
+                    wd = self._libc.inotify_add_watch(self._fd, os.fsencode(dirpath), _WATCH_MASK)
+                    if wd >= 0:
+                        self._watched_paths[dirpath] = wd
+                except Exception:
+                    pass
+
+    def start(self):
+        if not self.available or self._running:
+            return
+        self._running = True
+        self._thread = threading.Thread(target=self._loop, daemon=True, name="LocalSyncInotify")
+        self._thread.start()
+
+    def _loop(self):
+        while self._running and self._fd >= 0:
+            try:
+                ready, _, _ = select.select([self._fd], [], [], 0.5)
+                if ready and self._running:
+                    try:
+                        data = os.read(self._fd, 4096)
+                    except BlockingIOError:
+                        data = b""
+                    if data:
+                        self.on_change_event.set()
+            except OSError:
+                if not self._running:
+                    break
+                time.sleep(0.5)
+            except Exception:
+                time.sleep(0.5)
+
+    def stop(self):
+        self._running = False
+        t = getattr(self, "_thread", None)
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=2.0)
+        if self._fd >= 0:
+            try:
+                os.close(self._fd)
+            except OSError:
+                pass
+            self._fd = -1
+
+
 class LocalSyncWorker(threading.Thread):
-    """Background worker that synchronizes all enabled local_sync_rules for an account."""
+    """Background worker that synchronizes all enabled local_sync_rules for an account (real-time inotify + polling)."""
 
     def __init__(
         self,
@@ -47,24 +168,38 @@ class LocalSyncWorker(threading.Thread):
         self.paused = False
         # Track known local files per rule_id to detect deletions safely: {rule_id: {rel_path: item_id}}
         self._known_files: Dict[int, Dict[str, str]] = {}
+        self._dirty_event = threading.Event()
+        self._inotify = LinuxInotifyWatcher(self._dirty_event)
 
     def stop(self):
         self.running = False
+        self._dirty_event.set()
+        self._inotify.stop()
 
     def pause(self):
         self.paused = True
 
     def resume(self):
         self.paused = False
+        self._dirty_event.set()
 
     def run(self):
+        self._inotify.start()
         while self.running:
             try:
                 if not self.paused:
+                    rules = self.db.get_local_sync_rules(account_id=self.account_id, enabled_only=True)
+                    if rules and self._inotify.available:
+                        self._inotify.sync_watches([r["local_path"] for r in rules])
                     self.sync_all_rules()
             except Exception as e:
                 print(f"[LocalSync] Erro no ciclo de sincronização local ({self.account_id}): {e}")
-            time.sleep(self.scan_interval)
+            # Wait for real-time inotify event OR periodic cloud scan interval
+            triggered = self._dirty_event.wait(timeout=self.scan_interval)
+            if triggered:
+                self._dirty_event.clear()
+                # Short 0.5s debounce to coalesce rapid editor saves
+                time.sleep(0.5)
 
     def sync_all_rules(self):
         rules = self.db.get_local_sync_rules(account_id=self.account_id, enabled_only=True)
@@ -137,12 +272,28 @@ class LocalSyncWorker(threading.Thread):
                     continue
                 local_files[f_rel] = os.path.join(dirpath, fname)
 
+        # Track filenames managed by offline Google Docs export so TWO_WAY doesn't re-upload them as duplicates
+        exported_doc_names = set()
+        if export_mode != "LINK":
+            from core.docs_converter import get_export_target
+            for _fn, _ritem in remote_by_name.items():
+                _t = get_export_target(_ritem.get("mime_type", ""), mode=export_mode)
+                if _t:
+                    _ext = _t[1]
+                    _base = _ritem.get("name", "")
+                    if _base:
+                        exported_doc_names.add(_base if _base.endswith(_ext) else f"{_base}{_ext}")
+
         # 3. Local -> Cloud pass (TWO_WAY and UPLOAD_ONLY)
         if mode in ("TWO_WAY", "UPLOAD_ONLY"):
             for rel_path, full_local in local_files.items():
+                if rel_path in exported_doc_names:
+                    continue
                 if "/" in rel_path:
                     # Subfolder files: ensure parent cloud folder exists
                     parent_cloud_id = self._ensure_cloud_subpath(cloud_folder_id, os.path.dirname(rel_path))
+                    if not parent_cloud_id:
+                        continue
                     fname = os.path.basename(rel_path)
                     siblings = {c["name"]: c for c in self.db.get_children(parent_cloud_id, account_id=self.account_id) if not c.get("is_directory")}
                     remote_item = siblings.get(fname)
@@ -180,6 +331,16 @@ class LocalSyncWorker(threading.Thread):
                             updated = self.api.update_file_content(remote_item["id"], full_local)
                             if updated:
                                 stats["uploaded"] += 1
+                                new_md5 = updated.get("md5Checksum") or local_md5
+                                try:
+                                    with self.db._get_connection() as conn:
+                                        conn.execute(
+                                            "UPDATE items SET md5_checksum = ?, size = ?, modified_time = ?, sync_status = 'synced' WHERE id = ?",
+                                            (new_md5, os.path.getsize(full_local), int(os.path.getmtime(full_local)), remote_item["id"]),
+                                        )
+                                        conn.commit()
+                                except Exception:
+                                    pass
                                 self.db.log_activity(self.account_id, "EDIT", remote_item["id"], fname, "LocalSync atualizado")
                         elif action == "DEFER_ASK":
                             stats["conflicts"] += 1
@@ -215,6 +376,16 @@ class LocalSyncWorker(threading.Thread):
                     continue
                 if is_google_workspace_doc(ritem.get("mime_type", "")):
                     if export_mode != "LINK":
+                        from core.docs_converter import get_export_target
+                        tgt = get_export_target(ritem.get("mime_type", ""), mode=export_mode)
+                        if tgt:
+                            ext = tgt[1]
+                            safe_n = (ritem.get("name") or ritem["id"]).replace("/", "／").replace("\x00", "")
+                            exp_file = os.path.join(local_root, safe_n if safe_n.endswith(ext) else f"{safe_n}{ext}")
+                            remote_mtime = int(ritem.get("modified_time") or 0)
+                            if os.path.exists(exp_file) and int(os.path.getmtime(exp_file)) >= remote_mtime:
+                                stats["matched"] += 1
+                                continue
                         exported = export_document_offline(self.api, ritem, local_root, mode=export_mode)
                         if exported:
                             stats["downloaded"] += 1
@@ -280,5 +451,5 @@ class LocalSyncWorker(threading.Thread):
                         "sync_status": "synced",
                     })
                 else:
-                    break
+                    return None
         return curr_parent

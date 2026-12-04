@@ -181,30 +181,27 @@ O módulo [`core/diagnostic.py`](core/diagnostic.py) instala `install_global_cra
 
 ## 10. Servidor Integrado de Model Context Protocol (MCP) para Agentes de IA
 
-O módulo [`core/mcp_server.py`](core/mcp_server.py) implementa JSON-RPC 2.0 via `gdrive-cli mcp`, expondo `search_drive`, `get_sync_status` e `read_drive_file` para clientes MCP (Claude Desktop, Antigravity, etc.).
+O módulo [`core/mcp_server.py`](core/mcp_server.py) implementa JSON-RPC 2.0 via `gdrive-cli mcp`, expondo **8 ferramentas** para clientes MCP (Claude Desktop, Antigravity, etc.):
+* `search_drive`, `get_sync_status`, `read_drive_file` (incluindo exportação automática de Google Docs/Sheets para texto/CSV e resolução de atalhos), `list_folder`, `list_shared_items`, `list_permissions`, `share_drive_item` e `create_shortcut`.
 
 ---
 
-## 11. Ciclo de Vida do Daemon, Multi-Conta e OAuth Rate Limit
+## 11. Ciclo de Vida do Daemon, Multi-Conta, Performance e Compartilhamento
 
-1. `main.py` inicializa o IPC UNIX socket, SQLite WAL, `AuthManager` e cria um runtime isolado (`account_runtimes[acc_id]`) contendo `DriveAPI`, `CacheManager`, `SyncWorker`, `LocalSyncWorker` e thread FUSE dedicada para cada conta ativa.
-2. No encerramento (`SIGINT`/`SIGTERM`), para `LocalSyncWorker` e `SyncWorker`, desmonta cada ponto FUSE (`fusermount -uz`) e fecha o banco limpo.
-3. **Nota sobre Cota OAuth (`HTTP 403 Rate Limit`):** Quando utilizado com credenciais OAuth públicas compartilhadas (ex: projeto comunitário `202264815644`), o Google pode responder temporariamente com `403 Queries per minute`. O cliente trata isso automaticamente com backoff exponencial + jitter sem derrubar o FUSE; caso o usuário deseje cota 100% dedicada, basta criar um app OAuth Desktop gratuito no Google Cloud Console e informar `client_id`/`client_secret` no `config.json`.
+1. `main.py` inicializa o IPC UNIX socket, SQLite WAL (com pool de conexões thread-local), `AuthManager` e cria um runtime isolado (`account_runtimes[acc_id]`) contendo `DriveAPI` (com `urllib3` Keep-Alive pool, `AccountRateLimiter` Token Bucket e `BandwidthThrottle`), `CacheManager` (com read-ahead assíncrono), `SyncWorker` (com retomada de uploads interrompidos via `session_url`), `LocalSyncWorker` (com `LinuxInotifyWatcher` em tempo real) e thread FUSE dedicada (com cache LRU de caminhos).
+2. O FUSE expõe nativamente `/Compartilhados comigo`, `/Drives compartilhados`, `/Com estrela` e `/Lixeira`, além de resolver atalhos (`application/vnd.google-apps.shortcut`) e aplicar permissões POSIX reais (`0o555`/`0o444` e `EACCES`) conforme as `capabilities` da API v3.
+3. No encerramento (`SIGINT`/`SIGTERM`), para `LocalSyncWorker` e `SyncWorker`, desmonta cada ponto FUSE (`fusermount -uz`) e fecha todas as conexões SQLite limpas.
+4. **Nota sobre Cota OAuth (`HTTP 403 Rate Limit`):** O `AccountRateLimiter` coordena o ritmo de requisições e aplica cooldown compartilhado entre threads em `403/429`; para cota 100% dedicada, basta informar `client_id`/`client_secret` próprios no `config.json`.
 
 ---
 
 ## 12. Suíte de Testes Automatizados e Auditoria de Qualidade e Segurança
 
-### A. Auditoria Completa (`scripts/audit_and_test.py` / `gdrive-cli audit`)
-Executa 3 etapas em sequência:
-1. **Auditoria de Sintaxe Python:** Compila todos os `28/28` arquivos `.py` do repositório.
-2. **Bateria de 15 Testes Unitários e de Integração:**
-   * `TestIgnoreRulesEngine`: globs, negação `!`, regras de diretório `/` e recursão `**`.
-   * `TestConflictResolverAndTrash`: matriz de 4 casos, resolução `KEEP_BOTH` em upload e `move_to_os_trash`.
-   * `TestDocsConverter`: perfis `LINK`/`OPEN_DOCUMENT`/`MS_OFFICE` e chamada `export_google_doc`.
-   * `TestSyncEngineAndVFS`: Delta Sync `changes.list`, `LocalSyncWorker` + guarda de raiz ausente, coerência de cache MD5 + `/Compartilhados comigo`, `mkdir` real + `statfs()` de cota real, parsing RFC3339 e `flush()` sem duplicação.
-   * `TestAdvancedUILogic`: testador `.gitignore` em memória e resolução de conflitos em 1 clique (`KEEP_LOCAL`, `KEEP_CLOUD`, `KEEP_BOTH`).
-3. **Auditoria do Ambiente Real:** Status de `google-drive.service`, montagens FUSE ativas, `PRAGMA integrity_check` do SQLite e tamanho dos logs.
+### A. Suítes de Testes Automatizados
+* **`tests/simulation_suite.py` (7 testes):** SQLite, VFS, `.gdoc/.gsheet`, streaming por blocos, Google Omaha, MCP Server e upload queue.
+* **`tests/test_shared_features.py` (6 testes):** isolamento e resolução de `/Compartilhados comigo`, bloqueio `EACCES` em somente leitura, `/Drives compartilhados`, atalhos de pasta/Doc/binário, paginação do `SyncWorker` e links do Nautilus.
+* **`tests/test_evolution_suite.py` (6+ testes):** `AccountRateLimiter` + `BandwidthThrottle`, pool SQLite thread-local, read-ahead de cache, `/Com estrela` e `/Lixeira`, `LinuxInotifyWatcher`, retomada de upload resumível, multi-conta no Nautilus e 8 ferramentas MCP.
+* **`scripts/audit_and_test.py` (`gdrive-cli audit`):** compilação sintática, testes de regras `.gitignore`, matriz de conflitos, `docs_converter` e auditoria do ambiente real (`google-drive.service`, montagens FUSE e `PRAGMA integrity_check`).
 
 ### B. Diretrizes de Segurança
 * Tokens e banco de metadados restritos ao usuário (`~/.config/google-drive-linux/`).

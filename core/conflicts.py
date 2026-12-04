@@ -72,21 +72,36 @@ def move_to_os_trash(path: str) -> bool:
         base_name = os.path.basename(path.rstrip("/"))
         dst_name = base_name
         counter = 1
-        while os.path.exists(os.path.join(trash_files, dst_name)):
+        info_fd = None
+        info_path = ""
+        import urllib.parse
+        while True:
+            dst_path = os.path.join(trash_files, dst_name)
+            info_path = os.path.join(trash_info, f"{dst_name}.trashinfo")
+            if not os.path.exists(dst_path):
+                try:
+                    info_fd = os.open(info_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                    break
+                except FileExistsError:
+                    pass
             stem, ext = os.path.splitext(base_name)
             dst_name = f"{stem}.{counter}{ext}"
             counter += 1
 
-        dst_path = os.path.join(trash_files, dst_name)
-        shutil.move(path, dst_path)
-
-        info_path = os.path.join(trash_info, f"{dst_name}.trashinfo")
-        import urllib.parse
-        with open(info_path, "w", encoding="utf-8") as f:
-            f.write("[Trash Info]\n")
-            f.write(f"Path={urllib.parse.quote(os.path.abspath(path))}\n")
-            f.write(f"DeletionDate={time.strftime('%Y-%m-%dT%H:%M:%S')}\n")
-        return True
+        try:
+            with os.fdopen(info_fd, "w", encoding="utf-8") as f:
+                f.write("[Trash Info]\n")
+                f.write(f"Path={urllib.parse.quote(os.path.abspath(path))}\n")
+                f.write(f"DeletionDate={time.strftime('%Y-%m-%dT%H:%M:%S')}\n")
+            shutil.move(path, dst_path)
+            return True
+        except Exception:
+            try:
+                if info_path and os.path.exists(info_path):
+                    os.unlink(info_path)
+            except OSError:
+                pass
+            raise
     except Exception as e:
         print(f"[Trash] Falha ao mover '{path}' para a Lixeira: {e}")
         return False
@@ -129,6 +144,8 @@ class ConflictResolver:
         if local_deleted and cloud_changed:
             return "LOCAL_DELETE_CLOUD_EDIT"
         if local_changed and cloud_changed:
+            return "LOCAL_EDIT_CLOUD_EDIT"
+        if not baseline_md5 and not local_deleted and not cloud_deleted and local_md5 and cloud_md5 and local_md5 != cloud_md5:
             return "LOCAL_EDIT_CLOUD_EDIT"
         return None
 

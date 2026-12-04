@@ -137,6 +137,7 @@ class AuthManager:
         cfg = load_config()
         self.client_id = client_id or cfg.get("client_id") or DEFAULT_CLIENT_ID
         self.client_secret = client_secret if client_secret is not None else (cfg.get("client_secret") or DEFAULT_CLIENT_SECRET)
+        self._lock = threading.RLock()
         self.accounts = self._load_accounts_from_disk()
         self.last_error: Optional[str] = None
 
@@ -144,18 +145,16 @@ class AuthManager:
         if os.path.exists(ACCOUNTS_FILE_PATH):
             try:
                 with open(ACCOUNTS_FILE_PATH, "r", encoding="utf-8") as f:
-                    return json.load(f)
+                    data = json.load(f)
+                    return data if isinstance(data, dict) else {}
             except Exception:
                 return {}
         return {}
 
     def _save_accounts_to_disk(self):
-        with open(ACCOUNTS_FILE_PATH, "w", encoding="utf-8") as f:
-            json.dump(self.accounts, f, indent=2)
-        try:
-            os.chmod(ACCOUNTS_FILE_PATH, 0o600)
-        except Exception:
-            pass
+        with self._lock:
+            from core.config import _atomic_write_text
+            _atomic_write_text(ACCOUNTS_FILE_PATH, json.dumps(self.accounts, indent=2), mode=0o600)
 
     def _open_oauth_browser(self, auth_url: str, isolated: bool = False, redirect_uri: str = ""):
         """Open the OAuth URL in an independent native app window (GTK3+WebKit2) to keep Chrome 100% untouched."""
@@ -354,53 +353,61 @@ class AuthManager:
             print(f"[Auth] Erro ao trocar authorization code: {e}")
             return None
 
-    def refresh_access_token(self, account_id: str) -> Optional[str]:
-        account = self.accounts.get(account_id)
-        if not account or "tokens" not in account:
-            return None
+    def refresh_access_token(self, account_id: str, force: bool = True) -> Optional[str]:
+        with self._lock:
+            account = self.accounts.get(account_id)
+            if not account or "tokens" not in account:
+                return None
 
-        refresh_token = account["tokens"].get("refresh_token")
-        if not refresh_token:
-            return None
+            tokens = account["tokens"]
+            if not force and tokens.get("access_token") and time.time() < tokens.get("expires_at", 0):
+                return tokens.get("access_token")
 
-        payload = {
-            "client_id": self.client_id,
-            "client_secret": self.client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token"
-        }
+            refresh_token = tokens.get("refresh_token")
+            if not refresh_token:
+                return None
 
-        req = urllib.request.Request(
-            GOOGLE_TOKEN_URL,
-            data=urllib.parse.urlencode(payload).encode("utf-8"),
-            headers={"Content-Type": "application/x-www-form-urlencoded"}
-        )
+            payload = {
+                "client_id": self.client_id,
+                "client_secret": self.client_secret,
+                "refresh_token": refresh_token,
+                "grant_type": "refresh_token"
+            }
 
-        try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-                new_token = data.get("access_token")
-                account["tokens"]["access_token"] = new_token
-                if "expires_in" in data:
-                    account["tokens"]["expires_at"] = time.time() + float(data["expires_in"]) - 120
-                else:
-                    account["tokens"]["expires_at"] = time.time() + 3500
-                self._save_accounts_to_disk()
-                return new_token
-        except Exception as e:
-            print(f"[Auth] Erro ao renovar token da conta {account_id}: {e}")
-            return None
+            req = urllib.request.Request(
+                GOOGLE_TOKEN_URL,
+                data=urllib.parse.urlencode(payload).encode("utf-8"),
+                headers={"Content-Type": "application/x-www-form-urlencoded"}
+            )
+
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                    new_token = data.get("access_token")
+                    if not new_token:
+                        return None
+                    tokens["access_token"] = new_token
+                    if "expires_in" in data:
+                        tokens["expires_at"] = time.time() + float(data["expires_in"]) - 120
+                    else:
+                        tokens["expires_at"] = time.time() + 3500
+                    self._save_accounts_to_disk()
+                    return new_token
+            except Exception as e:
+                print(f"[Auth] Erro ao renovar token da conta {account_id}: {e}")
+                return None
 
     def get_valid_token(self, account_id: str) -> Optional[str]:
-        account = self.accounts.get(account_id)
-        if not account or "tokens" not in account:
-            return None
-        tokens = account["tokens"]
-        expires_at = tokens.get("expires_at", 0)
-        # Always proactively refresh if access_token is missing or expired
-        if not tokens.get("access_token") or time.time() >= expires_at:
-            return self.refresh_access_token(account_id)
-        return tokens.get("access_token")
+        with self._lock:
+            account = self.accounts.get(account_id)
+            if not account or "tokens" not in account:
+                return None
+            tokens = account["tokens"]
+            expires_at = tokens.get("expires_at", 0)
+            if tokens.get("access_token") and time.time() < expires_at:
+                return tokens.get("access_token")
+        # Refresh under lock (double-checks expiry to prevent thundering herd)
+        return self.refresh_access_token(account_id, force=False)
 
     def get_user_profile(self, access_token: str) -> Optional[Dict[str, Any]]:
         req = urllib.request.Request(

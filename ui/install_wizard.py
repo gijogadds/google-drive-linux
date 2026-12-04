@@ -176,17 +176,22 @@ def run_install_wizard() -> int:
         if use_default_forced or rb_default.get_active():
             chosen_mount = DEFAULT_MOUNT_POINT
         else:
-            chosen_mount = custom_entry.get_text().strip() or DEFAULT_MOUNT_POINT
+            raw_mount = custom_entry.get_text().strip() or DEFAULT_MOUNT_POINT
+            chosen_mount = os.path.abspath(os.path.expanduser(raw_mount))
 
         cfg["mount_point"] = chosen_mount
         cfg["autostart"] = autostart_cb.get_active()
         cfg["start_at_login"] = autostart_cb.get_active()
 
-        ensure_apparmor_allows_mount(chosen_mount)
-        if chosen_mount != DEFAULT_MOUNT_POINT and os.path.exists(DEFAULT_MOUNT_POINT):
-            unmount_fuse_path(DEFAULT_MOUNT_POINT, remove_if_empty=True)
-
         try:
+            ensure_apparmor_allows_mount(chosen_mount)
+            if chosen_mount != DEFAULT_MOUNT_POINT:
+                try:
+                    if os.path.lexists(DEFAULT_MOUNT_POINT):
+                        unmount_fuse_path(DEFAULT_MOUNT_POINT, remove_if_empty=True)
+                except OSError:
+                    unmount_fuse_path(DEFAULT_MOUNT_POINT, remove_if_empty=True)
+
             os.makedirs(chosen_mount, exist_ok=True)
             save_config(cfg)
             info = Gtk.MessageDialog(
@@ -202,7 +207,6 @@ def run_install_wizard() -> int:
             info.run()
             info.destroy()
             window.destroy()
-            Gtk.main_quit()
         except Exception as e:
             err = Gtk.MessageDialog(
                 transient_for=window,
@@ -224,7 +228,7 @@ def run_install_wizard() -> int:
 
     vbox.pack_end(btn_box, False, False, 0)
 
-    window.connect("destroy", lambda _: Gtk.main_quit())
+    window.connect("destroy", lambda _: Gtk.main_quit() if Gtk.main_level() > 0 else None)
     window.show_all()
     Gtk.main()
     return 0

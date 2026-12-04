@@ -41,7 +41,7 @@ except Exception:
 
 
 class GoogleDriveHomeWindow:
-    def __init__(self, config: Dict[str, Any], db, auth_manager=None, sync_worker=None, on_open_settings=None, on_account_connected=None, cache_manager=None):
+    def __init__(self, config: Dict[str, Any], db, auth_manager=None, sync_worker=None, on_open_settings=None, on_account_connected=None, cache_manager=None, on_quit=None):
         self.config = config
         self.db = db
         self.auth = auth_manager
@@ -49,6 +49,7 @@ class GoogleDriveHomeWindow:
         self.cache_manager = cache_manager
         self.on_open_settings = on_open_settings
         self.on_account_connected = on_account_connected
+        self.on_quit = on_quit
         self.window = None
         self.stack = None
         self.gear_menu = None
@@ -103,8 +104,14 @@ class GoogleDriveHomeWindow:
         GLib.idle_add(self._check_unconfigured_account_mounts)
 
     def _on_window_destroy(self, _widget):
-        self.window = None
+        tid = getattr(self, "_live_timer_id", None)
+        if tid:
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
         self._live_timer_id = None
+        self.window = None
 
     def _build_interface(self, window):
         assets_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "html")
@@ -201,6 +208,11 @@ class GoogleDriveHomeWindow:
         btn_nav_notifications.set_alignment(0, 0.5)
         sidebar.pack_start(btn_nav_notifications, False, False, 0)
 
+        btn_nav_shared = Gtk.Button(label="👥  Compartilhados")
+        btn_nav_shared.set_alignment(0, 0.5)
+        btn_nav_shared.set_tooltip_text("Pastas e arquivos compartilhados comigo e Drives compartilhados")
+        sidebar.pack_start(btn_nav_shared, False, False, 0)
+
         sidebar.pack_start(Gtk.Separator(orientation=Gtk.Orientation.HORIZONTAL), False, False, 4)
 
         btn_nav_local_sync = Gtk.Button(label="📁  Pastas Locais")
@@ -219,6 +231,11 @@ class GoogleDriveHomeWindow:
         sidebar.pack_start(btn_nav_conflicts, False, False, 0)
         self._btn_nav_conflicts = btn_nav_conflicts
 
+        btn_nav_trash = Gtk.Button(label="🗑️  Lixeira")
+        btn_nav_trash.set_alignment(0, 0.5)
+        btn_nav_trash.set_tooltip_text("Visualizar e restaurar itens da Lixeira do Google Drive")
+        sidebar.pack_start(btn_nav_trash, False, False, 0)
+
         body.pack_start(sidebar, False, False, 0)
         body.pack_start(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL), False, False, 0)
 
@@ -231,26 +248,32 @@ class GoogleDriveHomeWindow:
             btn_nav_home,
             btn_nav_activity,
             btn_nav_notifications,
+            btn_nav_shared,
             btn_nav_local_sync,
             btn_nav_ignore,
             btn_nav_conflicts,
+            btn_nav_trash,
         ]
         self._nav_map = {
             "home": btn_nav_home,
             "activity": btn_nav_activity,
             "notifications": btn_nav_notifications,
+            "shared": btn_nav_shared,
             "local_sync": btn_nav_local_sync,
             "ignore": btn_nav_ignore,
             "conflicts": btn_nav_conflicts,
+            "trash": btn_nav_trash,
         }
 
         # Conectar navegação das abas
         btn_nav_home.connect("clicked", lambda _: self._switch_tab(btn_nav_home, "home", self._nav_buttons))
         btn_nav_activity.connect("clicked", lambda _: self._switch_tab(btn_nav_activity, "activity", self._nav_buttons))
         btn_nav_notifications.connect("clicked", lambda _: self._switch_tab(btn_nav_notifications, "notifications", self._nav_buttons))
+        btn_nav_shared.connect("clicked", lambda _: self._switch_tab(btn_nav_shared, "shared", self._nav_buttons))
         btn_nav_local_sync.connect("clicked", lambda _: self._switch_tab(btn_nav_local_sync, "local_sync", self._nav_buttons))
         btn_nav_ignore.connect("clicked", lambda _: self._switch_tab(btn_nav_ignore, "ignore", self._nav_buttons))
         btn_nav_conflicts.connect("clicked", lambda _: self._switch_tab(btn_nav_conflicts, "conflicts", self._nav_buttons))
+        btn_nav_trash.connect("clicked", lambda _: self._switch_tab(btn_nav_trash, "trash", self._nav_buttons))
 
         # --- PÁGINA 1: INÍCIO (Tela com os 4 Cartões) ---
         page_home = self._create_page_home(assets_dir)
@@ -268,8 +291,14 @@ class GoogleDriveHomeWindow:
         page_search = self._create_page_search()
         self.stack.add_named(page_search, "search")
 
-        # --- PÁGINAS AVANÇADAS (Pastas Locais, Regras .gitignore, Conflitos) ---
-        from ui.advanced_views import LocalSyncPage, IgnoreRulesPage, ConflictsPage
+        # --- PÁGINAS AVANÇADAS (Compartilhados, Pastas Locais, Regras .gitignore, Conflitos, Lixeira) ---
+        from ui.advanced_views import LocalSyncPage, IgnoreRulesPage, ConflictsPage, SharedItemsPage, TrashPage
+        self._page_shared = SharedItemsPage(self.db, self.config, parent_window_getter=lambda: self.window)
+        self.stack.add_named(self._page_shared, "shared")
+
+        self._page_trash = TrashPage(self.db, self.config, parent_window_getter=lambda: self.window)
+        self.stack.add_named(self._page_trash, "trash")
+
         self._page_local_sync = LocalSyncPage(self.db, self.config, parent_window_getter=lambda: self.window)
         self.stack.add_named(self._page_local_sync, "local_sync")
 
@@ -308,7 +337,11 @@ class GoogleDriveHomeWindow:
         for b in all_buttons:
             b.set_relief(Gtk.ReliefStyle.NONE)
         active_btn.set_relief(Gtk.ReliefStyle.NORMAL)
-        if page_name == "local_sync" and self._page_local_sync is not None:
+        if page_name == "shared" and getattr(self, "_page_shared", None) is not None:
+            self._page_shared.refresh()
+        elif page_name == "trash" and getattr(self, "_page_trash", None) is not None:
+            self._page_trash.refresh()
+        elif page_name == "local_sync" and self._page_local_sync is not None:
             self._page_local_sync.refresh()
         elif page_name == "conflicts" and self._page_conflicts is not None:
             self._page_conflicts.refresh()
@@ -364,7 +397,7 @@ class GoogleDriveHomeWindow:
         menu.append(Gtk.SeparatorMenuItem())
 
         item_quit = Gtk.MenuItem(label="Sair")
-        item_quit.connect("activate", lambda _: Gtk.main_quit())
+        item_quit.connect("activate", lambda _: self.on_quit() if self.on_quit else Gtk.main_quit())
         menu.append(item_quit)
 
         menu.show_all()
@@ -385,17 +418,22 @@ class GoogleDriveHomeWindow:
         cache_path = os.path.join(cache_dir, f"{account_id}.png")
 
         if photo_url and (not os.path.exists(cache_path) or os.path.getsize(cache_path) == 0):
-            try:
-                # Request high-res square crop from Google User Content
-                hi_res_url = photo_url.replace("=s96-c", "=s192-c")
-                req = urllib.request.Request(hi_res_url, headers={"User-Agent": "GoogleDriveLinux/1.0"})
-                with urllib.request.urlopen(req, timeout=4) as resp:
-                    data = resp.read()
-                    if data:
-                        with open(cache_path, "wb") as f:
-                            f.write(data)
-            except Exception as e:
-                print(f"[UI] Aviso ao baixar foto de perfil: {e}")
+            # Download avatar asynchronously in background so GTK main thread never blocks
+            def _bg_fetch_avatar(url=photo_url, dest=cache_path):
+                try:
+                    hi_res_url = url.replace("=s96-c", "=s192-c")
+                    req = urllib.request.Request(hi_res_url, headers={"User-Agent": "GoogleDriveLinux/1.0"})
+                    with urllib.request.urlopen(req, timeout=4) as resp:
+                        data = resp.read()
+                        if data:
+                            tmp_av = f"{dest}.{threading.get_ident()}.tmp"
+                            with open(tmp_av, "wb") as f:
+                                f.write(data)
+                            os.replace(tmp_av, dest)
+                except Exception as e:
+                    print(f"[UI] Aviso ao baixar foto de perfil: {e}")
+
+            threading.Thread(target=_bg_fetch_avatar, daemon=True).start()
 
         try:
             import cairo
@@ -470,7 +508,7 @@ class GoogleDriveHomeWindow:
         # "Olá, <Nome>!" & Email
         lbl_hello = Gtk.Label()
         if accounts:
-            lbl_hello.set_markup(f"<big><b>Olá, {name}!</b></big>")
+            lbl_hello.set_markup(f"<big><b>Olá, {GLib.markup_escape_text(str(name))}!</b></big>")
         else:
             lbl_hello.set_markup("<big><b>Conecte sua Conta Google</b></big>")
         vbox.pack_start(lbl_hello, False, False, 0)
@@ -679,11 +717,11 @@ class GoogleDriveHomeWindow:
         # Card 3: Shared Files Card
         card3 = self._create_card(
             "Ver os arquivos que foram compartilhados com você",
-            "Fique por dentro dos arquivos compartilhados no Drive para Web.",
+            "Acesse Compartilhados comigo e Drives compartilhados direto no app e no seu gerenciador de arquivos.",
             "",
             os.path.join(assets_dir, "Selling-point-3.svg"),
-            action_label="Ver tudo",
-            action_callback=lambda: webbrowser.open("https://drive.google.com/drive/shared-with-me")
+            action_label="Ver compartilhados",
+            action_callback=lambda: self._navigate_to("shared")
         )
         grid.attach(card3, 0, 1, 1, 1)
 
@@ -1068,15 +1106,21 @@ class GoogleDriveHomeWindow:
 
     # --- Actions ---
     def _on_open_folder(self):
-        from core.config import get_account_mount_point
-        accs = self.db.get_accounts()
-        active_acc = accs[0] if accs else {}
-        mount_pt = get_account_mount_point(
-            self.config,
-            active_acc.get("account_id", ""),
-            email=active_acc.get("email", "")
-        )
-        subprocess.Popen(["xdg-open", mount_pt])
+        try:
+            from core.config import get_account_mount_point
+            accs = self.db.get_accounts()
+            active_acc = accs[0] if accs else {}
+            primary_id = list(self.auth.accounts.keys())[0] if (self.auth and self.auth.accounts) else (accs[0]["account_id"] if accs else "")
+            aid = active_acc.get("account_id", "")
+            mount_pt = get_account_mount_point(
+                self.config,
+                aid,
+                email=active_acc.get("email", ""),
+                is_primary=(aid == primary_id),
+            )
+            subprocess.Popen(["xdg-open", mount_pt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            print(f"[UI] Erro ao abrir pasta do Drive: {e}")
 
     def _on_toggle_pause(self, btn):
         if self.sync_worker:
@@ -1197,16 +1241,19 @@ class GoogleDriveHomeWindow:
             print(f"[UI] Aviso ao processar alteração de busca: {e}")
 
     def _open_local_path(self, full_path: str, reveal_folder: bool = False):
-        if not reveal_folder and full_path.endswith((".gdoc", ".gsheet", ".gslides", ".gform", ".desktop")):
-            from core.doc_launcher import launch_doc_as_app
-            launch_doc_as_app(full_path, background=True)
-            return
-        target = os.path.dirname(full_path) if reveal_folder else full_path
-        if not os.path.exists(target):
-            parent = os.path.dirname(full_path)
-            if os.path.exists(parent):
-                target = parent
-        subprocess.Popen(["xdg-open", target])
+        try:
+            if not reveal_folder and full_path.endswith((".gdoc", ".gsheet", ".gslides", ".gform", ".desktop")):
+                from core.doc_launcher import launch_doc_as_app
+                launch_doc_as_app(full_path, background=True)
+                return
+            target = os.path.dirname(full_path) if reveal_folder else full_path
+            if not os.path.exists(target):
+                parent = os.path.dirname(full_path)
+                if os.path.exists(parent):
+                    target = parent
+            subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            print(f"[UI] Erro ao abrir caminho local '{full_path}': {e}")
 
     @staticmethod
     def _build_drive_web_url(item: Dict[str, Any]) -> str:
@@ -2144,6 +2191,20 @@ class SettingsDialog:
         adv_grid.attach(lbl_workers, 0, 2, 1, 1)
         adv_grid.attach(spin_workers, 1, 2, 1, 1)
 
+        lbl_up_lim = Gtk.Label(label="Limite de Upload (KB/s, 0 = ilimitado):")
+        lbl_up_lim.set_alignment(0, 0.5)
+        spin_up_lim = Gtk.SpinButton.new_with_range(0, 1000000, 100)
+        spin_up_lim.set_value(float(self.config.get("upload_limit_kbps", 0)))
+        adv_grid.attach(lbl_up_lim, 0, 3, 1, 1)
+        adv_grid.attach(spin_up_lim, 1, 3, 1, 1)
+
+        lbl_dn_lim = Gtk.Label(label="Limite de Download (KB/s, 0 = ilimitado):")
+        lbl_dn_lim.set_alignment(0, 0.5)
+        spin_dn_lim = Gtk.SpinButton.new_with_range(0, 1000000, 100)
+        spin_dn_lim.set_value(float(self.config.get("download_limit_kbps", 0)))
+        adv_grid.attach(lbl_dn_lim, 0, 4, 1, 1)
+        adv_grid.attach(spin_dn_lim, 1, 4, 1, 1)
+
         adv_frame.add(adv_grid)
         vbox.pack_start(adv_frame, False, False, 0)
 
@@ -2167,6 +2228,8 @@ class SettingsDialog:
             updated_config["docs_export_mode"] = cb_docs_exp.get_active_id() or "LINK"
             updated_config["missing_file_behavior"] = cb_missing_bh.get_active_id() or "UNSYNC"
             updated_config["max_sync_workers"] = int(spin_workers.get_value())
+            updated_config["upload_limit_kbps"] = int(spin_up_lim.get_value())
+            updated_config["download_limit_kbps"] = int(spin_dn_lim.get_value())
 
             if "account_mounts" not in updated_config or not isinstance(updated_config.get("account_mounts"), dict):
                 updated_config["account_mounts"] = {}
@@ -2229,11 +2292,12 @@ class SettingsDialog:
             acc = self.auth_manager.login_interactive()
 
             def _on_done():
+                parent_alive = self.window is not None and self.window is parent_window
                 if acc:
                     if self.on_account_connected:
                         self.on_account_connected(acc)
                     dialog = Gtk.MessageDialog(
-                        transient_for=parent_window,
+                        transient_for=parent_window if parent_alive else None,
                         message_type=Gtk.MessageType.INFO,
                         buttons=Gtk.ButtonsType.OK,
                         text=f"Conta conectada com sucesso: {acc.get('email')}!"
@@ -2244,11 +2308,15 @@ class SettingsDialog:
                         self.window.destroy()
                     self.show()
                 else:
-                    btn_login.set_sensitive(True)
-                    btn_login.set_label("+ Adicionar Conta Google (Login no Navegador)")
+                    if parent_alive:
+                        try:
+                            btn_login.set_sensitive(True)
+                            btn_login.set_label("+ Adicionar Conta Google (Login no Navegador)")
+                        except Exception:
+                            pass
                     err_msg = getattr(self.auth_manager, "last_error", None) or "Não foi possível concluir a autenticação com o Google."
                     err_dlg = Gtk.MessageDialog(
-                        transient_for=parent_window,
+                        transient_for=parent_window if parent_alive else None,
                         message_type=Gtk.MessageType.ERROR,
                         buttons=Gtk.ButtonsType.OK,
                         text="Não foi possível concluir o login da conta"
@@ -2256,6 +2324,7 @@ class SettingsDialog:
                     err_dlg.format_secondary_text(err_msg)
                     err_dlg.run()
                     err_dlg.destroy()
+                return False
 
             GLib.idle_add(_on_done)
 

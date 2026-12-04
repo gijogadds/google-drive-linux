@@ -149,12 +149,20 @@ def _write_freedesktop_png(raw_image_bytes: bytes, dest_path: str, uri: str, mti
             meta.add_text("Software", "GNOME::ThumbnailFactory")
 
             tmp_path = f"{dest_path}.{threading.get_ident()}.tmp"
-            img.save(tmp_path, format="PNG", pnginfo=meta)
             try:
-                os.chmod(tmp_path, 0o600)
-            except OSError:
-                pass
-            os.replace(tmp_path, dest_path)
+                img.save(tmp_path, format="PNG", pnginfo=meta)
+                try:
+                    os.chmod(tmp_path, 0o600)
+                except OSError:
+                    pass
+                os.replace(tmp_path, dest_path)
+            except Exception:
+                try:
+                    if os.path.exists(tmp_path):
+                        os.remove(tmp_path)
+                except OSError:
+                    pass
+                raise
         return True
     except Exception:
         return False
@@ -204,17 +212,25 @@ class ThumbnailHydrator:
             self._schedule_item(cid, abs_path, mtime, tlink)
 
         # If items were indexed before thumbnail_link was stored, fetch them once per directory in background
-        if missing_links and dir_id and dir_id not in ("__shared__",) and hasattr(self.api, "list_files"):
+        if missing_links and dir_id and not str(dir_id).startswith("__") and hasattr(self.api, "list_files"):
             with self._lock:
                 if dir_id in self._refreshed_dirs:
                     return
                 self._refreshed_dirs.add(dir_id)
-            self._pool.submit(self._backfill_dir_thumbnails, dir_id, missing_links)
+            try:
+                self._pool.submit(self._backfill_dir_thumbnails, dir_id, missing_links)
+            except Exception:
+                with self._lock:
+                    self._refreshed_dirs.discard(dir_id)
 
     def _backfill_dir_thumbnails(self, dir_id: str, missing_links: List[tuple]):
         try:
             q = f"'{dir_id}' in parents and trashed = false"
             resp = self.api.list_files(q=q, page_size=200)
+            if getattr(self.api, "last_request_failed", False):
+                with self._lock:
+                    self._refreshed_dirs.discard(dir_id)
+                return
             files = resp.get("files", [])
             if not files:
                 return
@@ -236,7 +252,8 @@ class ThumbnailHydrator:
                 if tlink:
                     self._schedule_item(cid, abs_path, mtime, tlink)
         except Exception:
-            pass
+            with self._lock:
+                self._refreshed_dirs.discard(dir_id)
 
     def _schedule_item(self, item_id: str, abs_path: str, mtime: int, thumb_url: str):
         uri = path_to_file_uri(abs_path)
@@ -252,7 +269,11 @@ class ThumbnailHydrator:
                 return
             self._in_flight.add(h)
 
-        self._pool.submit(self._fetch_and_save, h, uri, mtime, thumb_url)
+        try:
+            self._pool.submit(self._fetch_and_save, h, uri, mtime, thumb_url)
+        except Exception:
+            with self._lock:
+                self._in_flight.discard(h)
 
     def _fetch_and_save(self, thumb_hash: str, uri: str, mtime: int, thumb_url: str):
         try:
@@ -279,20 +300,40 @@ class ThumbnailHydrator:
             with self._lock:
                 self._in_flight.discard(thumb_hash)
 
+    @staticmethod
+    def _is_trusted_google_thumb_url(url: str) -> bool:
+        try:
+            parsed = urllib.parse.urlparse(url)
+            host = (parsed.hostname or "").lower()
+            return parsed.scheme == "https" and (
+                host == "googleusercontent.com"
+                or host.endswith(".googleusercontent.com")
+                or host == "google.com"
+                or host.endswith(".google.com")
+                or host.endswith(".googleapis.com")
+            )
+        except Exception:
+            return False
+
     def _download_thumb(self, url: str) -> Optional[bytes]:
+        if not self._is_trusted_google_thumb_url(url):
+            return None
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "GoogleDriveLinuxClient/133.0"})
-            with urllib.request.urlopen(req, timeout=12) as resp:
+            opener = self.api._urlopen if hasattr(self.api, "_urlopen") else urllib.request.urlopen
+            with opener(req, timeout=12) as resp:
                 data = resp.read(2 * 1024 * 1024)
                 return data if data else None
-        except Exception:
-            # Retry once with Bearer token in case Drive thumbnail URL requires auth
-            try:
-                if hasattr(self.api, "_get_headers"):
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403) and hasattr(self.api, "_get_headers"):
+                try:
                     req = urllib.request.Request(url, headers=self.api._get_headers())
-                    with urllib.request.urlopen(req, timeout=12) as resp:
+                    opener = self.api._urlopen if hasattr(self.api, "_urlopen") else urllib.request.urlopen
+                    with opener(req, timeout=12) as resp:
                         data = resp.read(2 * 1024 * 1024)
                         return data if data else None
-            except Exception:
-                return None
-        return None
+                except Exception:
+                    return None
+            return None
+        except Exception:
+            return None

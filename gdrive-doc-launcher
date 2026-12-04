@@ -12,19 +12,24 @@ import sys
 import os
 import argparse
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 from core.doc_launcher import launch_doc_as_app
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Google Drive Standalone Workspace Launcher")
     parser.add_argument("target", nargs="?", default="", help="File path, URL, file ID, or doc type")
-    parser.add_argument("doc_type_pos", nargs="?", default="", help="Optional doc type (doc, sheet, slide)")
+    parser.add_argument("doc_type_pos", nargs="?", default="", help="Optional doc type (doc, sheet, slide, form)")
     parser.add_argument("title", nargs="?", default="", help="Optional initial window title")
-    parser.add_argument("--type", "--doc-type", dest="doc_type", default="", help="Type of document (doc, sheet, slide)")
+    parser.add_argument("--type", "--doc-type", dest="doc_type", default="", help="Type of document (doc, sheet, slide, form)")
+    parser.add_argument("--title", dest="title_flag", default="", help="Optional initial window title")
     parser.add_argument("--account", "--acc", dest="account", default="", help="Target account ID or email")
     parser.add_argument("--new-doc", action="store_true", help="Create new Google Doc")
     parser.add_argument("--new-sheet", action="store_true", help="Create new Google Sheet")
     parser.add_argument("--new-slide", action="store_true", help="Create new Google Slide")
+    parser.add_argument("--home-doc", action="store_true", help="Open Google Docs home")
+    parser.add_argument("--home-sheet", action="store_true", help="Open Google Sheets home")
+    parser.add_argument("--home-slide", action="store_true", help="Open Google Slides home")
+    parser.add_argument("--home-form", action="store_true", help="Open Google Forms home")
 
     args, unknown = parser.parse_known_args()
 
@@ -32,8 +37,13 @@ if __name__ == "__main__":
     if target in ("%f", "%F", "%u", "%U"):
         target = ""
 
-    doc_type = args.doc_type or args.doc_type_pos or ""
-    title = args.title
+    if args.doc_type and args.doc_type_pos and not args.title:
+        # Caller passed `--type=<t> <target> <title>`
+        doc_type = args.doc_type
+        title = args.title_flag or args.doc_type_pos
+    else:
+        doc_type = args.doc_type or args.doc_type_pos or ""
+        title = args.title_flag or args.title
 
     if args.new_doc:
         target = "--new-doc"
@@ -44,6 +54,18 @@ if __name__ == "__main__":
     elif args.new_slide:
         target = "--new-slide"
         doc_type = "slide"
+    elif args.home_doc:
+        target = "--home-doc"
+        doc_type = "doc"
+    elif args.home_sheet:
+        target = "--home-sheet"
+        doc_type = "sheet"
+    elif args.home_slide:
+        target = "--home-slide"
+        doc_type = "slide"
+    elif args.home_form:
+        target = "--home-form"
+        doc_type = "form"
 
     if not target and not doc_type:
         target = "doc"
@@ -55,6 +77,8 @@ if __name__ == "__main__":
             doc_type = "sheet"
         elif target in ("slide", "presentation", "--home-slide", "--new-slide"):
             doc_type = "slide"
+        elif target in ("form", "forms", "--home-form"):
+            doc_type = "form"
         elif target in ("doc", "document", "--home-doc", "--new-doc"):
             doc_type = "doc"
         else:

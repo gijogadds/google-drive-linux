@@ -24,15 +24,18 @@ try:
     if GLib.get_application_name() != "Google Drive":
         GLib.set_application_name("Google Drive")
     Gdk.set_program_class("google-drive")
-    _icon_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icons", "drive_fs.png")
-    if os.path.exists(_icon_file):
-        try:
-            Gtk.Window.set_default_icon_from_file(_icon_file)
-        except Exception:
-            pass
+    HAS_DISPLAY = Gdk.Display.get_default() is not None
+    if HAS_DISPLAY:
+        _icon_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "icons", "drive_fs.png")
+        if os.path.exists(_icon_file):
+            try:
+                Gtk.Window.set_default_icon_from_file(_icon_file)
+            except Exception:
+                pass
     HAS_GLIB = True
 except Exception:
     HAS_GLIB = False
+    HAS_DISPLAY = False
 
 from core.config import (
     load_config, save_config, ensure_directories, unmount_fuse_path,
@@ -81,6 +84,7 @@ def _setup_file_logging():
             def __init__(self, original, path):
                 self.original = original
                 self.path = path
+                self._lock = threading.Lock()
 
             def write(self, data):
                 if self.original:
@@ -90,22 +94,23 @@ def _setup_file_logging():
                     except Exception:
                         pass
                 if data and data.strip():
-                    try:
-                        if os.path.exists(self.path) and os.path.getsize(self.path) > 5 * 1024 * 1024:
-                            rot = self.path + ".1"
-                            try:
-                                if os.path.exists(rot):
-                                    os.remove(rot)
-                                os.rename(self.path, rot)
-                            except Exception:
-                                pass
-                        ts = time.strftime("%Y-%m-%d %H:%M:%S")
-                        with open(self.path, "a", encoding="utf-8") as f:
-                            for line in data.splitlines():
-                                if line.strip():
-                                    f.write(f"[{ts}] {line}\n")
-                    except Exception:
-                        pass
+                    with self._lock:
+                        try:
+                            if os.path.exists(self.path) and os.path.getsize(self.path) > 5 * 1024 * 1024:
+                                rot = self.path + ".1"
+                                try:
+                                    if os.path.exists(rot):
+                                        os.remove(rot)
+                                    os.rename(self.path, rot)
+                                except Exception:
+                                    pass
+                            ts = time.strftime("%Y-%m-%d %H:%M:%S")
+                            with open(self.path, "a", encoding="utf-8") as f:
+                                for line in data.splitlines():
+                                    if line.strip():
+                                        f.write(f"[{ts}] {line}\n")
+                        except Exception:
+                            pass
 
             def flush(self):
                 if self.original:
@@ -144,6 +149,8 @@ class GoogleDriveDaemon:
         self.open_home_on_start = open_home_on_start
         self.open_settings_on_start = open_settings_on_start
         self.running = True
+        self._sync_lock = threading.RLock()
+        self._cleaned_up = False
 
     def _mount_vfs_for_account(self, account_id: str, mount_pt: str, api, cache) -> tuple:
         """Create mount directory and start FUSE thread at mount_pt for a specific account."""
@@ -151,11 +158,16 @@ class GoogleDriveDaemon:
         old_mount = rt.get("mount_point")
         if old_mount and old_mount != mount_pt:
             unmount_fuse_path(old_mount, remove_if_empty=True)
-        if mount_pt != DEFAULT_MOUNT_POINT and os.path.exists(DEFAULT_MOUNT_POINT):
-            # Only clean default mount point if no account uses it
+        # Always clear any stale/ENOTCONN FUSE mount at mount_pt before makedirs/mount
+        unmount_fuse_path(mount_pt, remove_if_empty=False)
+        if mount_pt != DEFAULT_MOUNT_POINT:
             used_mounts = set((self.config.get("account_mounts") or {}).values())
             if DEFAULT_MOUNT_POINT not in used_mounts:
-                unmount_fuse_path(DEFAULT_MOUNT_POINT, remove_if_empty=True)
+                try:
+                    if os.path.lexists(DEFAULT_MOUNT_POINT):
+                        unmount_fuse_path(DEFAULT_MOUNT_POINT, remove_if_empty=True)
+                except OSError:
+                    unmount_fuse_path(DEFAULT_MOUNT_POINT, remove_if_empty=True)
 
         ensure_apparmor_allows_mount(mount_pt)
         ensure_nautilus_mount_icons(self.config)
@@ -198,6 +210,10 @@ class GoogleDriveDaemon:
 
     def ensure_sync_started(self):
         """Start SyncWorker and FUSE mount for all connected accounts simultaneously, and focus the active account."""
+        with self._sync_lock:
+            self._ensure_sync_started_locked()
+
+    def _ensure_sync_started_locked(self):
         accounts = self.db.get_accounts()
         if not accounts:
             return
@@ -221,7 +237,13 @@ class GoogleDriveDaemon:
             mount_pt = get_account_mount_point(self.config, acc_id, email=email, is_primary=is_primary)
 
             if acc_id not in self.account_runtimes:
-                api = DriveAPI(self.auth, acc_id, proxy_config=self.config.get("proxy_config"))
+                api = DriveAPI(
+                    self.auth,
+                    acc_id,
+                    proxy_config=self.config.get("proxy_config"),
+                    upload_limit_kbps=float(self.config.get("upload_limit_kbps") or 0),
+                    download_limit_kbps=float(self.config.get("download_limit_kbps") or 0),
+                )
                 base_cache = self.config.get("cache_dir") or os.path.expanduser("~/.cache/google-drive-linux")
                 acc_cache_dir = base_cache if is_primary else os.path.join(base_cache, f"acc_{acc_id}")
                 cache = CacheManager(
@@ -293,18 +315,46 @@ class GoogleDriveDaemon:
                 srv.bind(IPC_SOCKET_PATH)
                 os.chmod(IPC_SOCKET_PATH, 0o600)
                 srv.listen(5)
+                srv.settimeout(1.0)
                 while self.running:
                     try:
                         conn, _ = srv.accept()
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        if not self.running:
+                            break
+                        continue
+                    try:
                         with conn:
+                            conn.settimeout(2.0)
                             data = conn.recv(128).decode("utf-8", errors="ignore").strip()
-                            if data == "OPEN_HOME" and HAS_GLIB:
-                                GLib.idle_add(self.open_home)
-                            elif data == "OPEN_SETTINGS" and HAS_GLIB:
-                                GLib.idle_add(self.open_settings)
+                            if data in ("OPEN_HOME", "OPEN_SETTINGS"):
+                                if not (HAS_GLIB and HAS_DISPLAY):
+                                    conn.sendall(b"NO_DISPLAY")
+                                    continue
+                                ack = threading.Event()
+                                target_fn = self.open_home if data == "OPEN_HOME" else self.open_settings
+
+                                def _run_ui(fn=target_fn, ev=ack):
+                                    try:
+                                        fn()
+                                    except Exception as ui_err:
+                                        print(f"[IPC] Erro ao abrir janela ({data}): {ui_err}")
+                                    finally:
+                                        ev.set()
+                                    return False
+
+                                GLib.idle_add(_run_ui)
+                                if ack.wait(timeout=2.5):
+                                    conn.sendall(b"OK")
+                                else:
+                                    conn.sendall(b"TIMEOUT")
                             elif data == "SYNC_START":
                                 self.ensure_sync_started()
-                            conn.sendall(b"OK")
+                                conn.sendall(b"OK")
+                            else:
+                                conn.sendall(b"OK")
                     except Exception:
                         if not self.running:
                             break
@@ -343,6 +393,7 @@ class GoogleDriveDaemon:
                 on_open_settings=self.open_settings,
                 on_account_connected=self._on_account_connected,
                 cache_manager=self.cache,
+                on_quit=self._request_shutdown,
             )
         self.home_window.show()
         return False
@@ -407,10 +458,11 @@ class GoogleDriveDaemon:
             omaha_updater=self.updater,
             github_updater=self.github_updater,
             on_open_settings=self.open_settings,
-            on_open_home=self.open_home
+            on_open_home=self.open_home,
+            on_quit=self._request_shutdown,
         )
 
-        if HAS_GLIB:
+        if HAS_GLIB and HAS_DISPLAY:
             if self.open_settings_on_start:
                 GLib.idle_add(self.open_settings)
             elif self.open_home_on_start:
@@ -419,7 +471,9 @@ class GoogleDriveDaemon:
         try:
             self.indicator.run()
         except KeyboardInterrupt:
-            self._handle_shutdown(None, None)
+            pass
+        finally:
+            self._cleanup_resources()
 
     def _periodic_account_check(self):
         accounts = self.db.get_accounts()
@@ -444,6 +498,14 @@ class GoogleDriveDaemon:
             self.indicator.update_menu()
         if self.settings_dialog:
             self.settings_dialog.config = self.config
+
+        # Apply updated bandwidth limits live to all running DriveAPI instances
+        up_kbps = float(self.config.get("upload_limit_kbps") or 0)
+        dn_kbps = float(self.config.get("download_limit_kbps") or 0)
+        for _acc_id, _rt in list(self.account_runtimes.items()):
+            api_obj = _rt.get("api")
+            if api_obj and hasattr(api_obj, "set_bandwidth_limits"):
+                api_obj.set_bandwidth_limits(up_kbps, dn_kbps)
 
         # Apply any renamed/relocated account mounts immediately
         new_account_mounts = self.config.get("account_mounts") or {}
@@ -471,7 +533,22 @@ class GoogleDriveDaemon:
         print("[Config] Novas configurações aplicadas com sucesso.")
         return True, f"Configurações salvas e aplicadas com sucesso!\n\nPasta do Google Drive ativa em:\n{new_mount}"
 
-    def _handle_shutdown(self, signum, frame):
+    def _request_shutdown(self):
+        self.running = False
+        if HAS_GLIB and HAS_DISPLAY:
+            try:
+                if Gtk.main_level() > 0:
+                    Gtk.main_quit()
+                    return
+            except Exception:
+                pass
+        self._cleanup_resources()
+        sys.exit(0)
+
+    def _cleanup_resources(self):
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
         print("\n[Encerrando] Desmontando sistema de arquivos e finalizando threads...")
         self.running = False
         for acc_id, rt in list(self.account_runtimes.items()):
@@ -497,6 +574,20 @@ class GoogleDriveDaemon:
             self.updater.stop()
         if self.github_updater:
             self.github_updater.stop()
+        try:
+            self.db.close_all()
+        except Exception:
+            pass
+
+    def _handle_shutdown(self, signum, frame):
+        self.running = False
+        if HAS_GLIB and HAS_DISPLAY:
+            try:
+                GLib.idle_add(self._request_shutdown)
+                return
+            except Exception:
+                pass
+        self._cleanup_resources()
         sys.exit(0)
 
 

@@ -405,14 +405,30 @@ def _run_native_webkit_app(url: str, doc_type: str, initial_title: str = "", acc
     webview.connect("context-menu", _on_context_menu)
 
     # Open external links in default browser instead of navigating the editor away
+    def _is_google_workspace_host(target_uri: str) -> bool:
+        try:
+            p = urllib.parse.urlparse(target_uri)
+            host = (p.hostname or "").lower()
+            return p.scheme == "https" and host in ("docs.google.com", "accounts.google.com", "drive.google.com")
+        except Exception:
+            return False
+
+    def _safe_open_external(target_uri: str):
+        try:
+            p = urllib.parse.urlparse(target_uri)
+            if p.scheme in ("http", "https", "mailto"):
+                subprocess.Popen(["xdg-open", target_uri], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception:
+            pass
+
     def _on_decide_policy(wv, decision, decision_type):
         if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
             action = decision.get_navigation_action()
             req = action.get_request()
             target_uri = req.get_uri() if req else ""
             if action.get_navigation_type() == WebKit2.NavigationType.LINK_CLICKED and target_uri:
-                if not any(h in target_uri for h in ("docs.google.com", "accounts.google.com", "drive.google.com")):
-                    subprocess.Popen(["xdg-open", target_uri])
+                if not _is_google_workspace_host(target_uri):
+                    _safe_open_external(target_uri)
                     decision.ignore()
                     return True
         return False
@@ -441,18 +457,20 @@ def _run_native_webkit_app(url: str, doc_type: str, initial_title: str = "", acc
         req = navigation_action.get_request()
         target_uri = req.get_uri() if req else ""
         if target_uri:
-            if any(h in target_uri for h in ("docs.google.com", "accounts.google.com", "drive.google.com")):
+            if _is_google_workspace_host(target_uri):
                 wv.load_uri(target_uri)
             else:
-                subprocess.Popen(["xdg-open", target_uri])
+                _safe_open_external(target_uri)
         return None
 
     def _on_download_started(_ctx, download):
         def _on_decide_destination(dl, suggested_filename):
-            dl_dir = os.path.expanduser("~/Downloads")
+            dl_dir = os.path.realpath(os.path.expanduser("~/Downloads"))
             os.makedirs(dl_dir, exist_ok=True)
-            fname = suggested_filename or "documento_exportado"
-            dest_path = os.path.join(dl_dir, fname)
+            fname = os.path.basename((suggested_filename or "documento_exportado").replace("\x00", "")) or "documento_exportado"
+            dest_path = os.path.realpath(os.path.join(dl_dir, fname))
+            if not (dest_path == dl_dir or dest_path.startswith(dl_dir + os.sep)):
+                dest_path = os.path.join(dl_dir, "documento_exportado")
             base, ext = os.path.splitext(dest_path)
             counter = 1
             while os.path.exists(dest_path):
@@ -552,9 +570,12 @@ def _launch_embedded_runner(url: str, doc_type: str, title: str, account_id: str
     ]
 
     # Check for seed cookies from native session if available
-    safe_id = account_id if account_id else "default"
+    import re
+    import tempfile
+    safe_id = re.sub(r"[^A-Za-z0-9_\-]", "", account_id or "") or "default"
     webkit_cookies = os.path.expanduser(f"~/.config/google-drive-linux/workspace_webkit/acc_{safe_id}/cookies.sqlite")
     if os.path.exists(webkit_cookies):
+        conn = None
         try:
             import sqlite3
             conn = sqlite3.connect(f"file:{webkit_cookies}?mode=ro", uri=True)
@@ -571,14 +592,25 @@ def _launch_embedded_runner(url: str, doc_type: str, title: str, account_id: str
                     "secure": bool(c_sec),
                     "httpOnly": bool(c_http)
                 })
-            conn.close()
             if cookies:
-                seed_path = f"/tmp/gdrive_seed_cookies_{safe_id}.json"
-                with open(seed_path, "w", encoding="utf-8") as f:
+                seed_dir = os.path.expanduser("~/.config/google-drive-linux/workspace_webkit")
+                os.makedirs(seed_dir, mode=0o700, exist_ok=True)
+                fd, seed_path = tempfile.mkstemp(prefix=f"seed_cookies_{safe_id}_", suffix=".json", dir=seed_dir)
+                try:
+                    os.chmod(seed_path, 0o600)
+                except OSError:
+                    pass
+                with os.fdopen(fd, "w", encoding="utf-8") as f:
                     json.dump(cookies, f)
                 cmd.append(f"--doc-cookies={seed_path}")
         except Exception:
             pass
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
 
     if background:
         subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)

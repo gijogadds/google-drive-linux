@@ -8,8 +8,8 @@ import os
 import argparse
 import json
 
-# Ensure project root is in python path
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+# Ensure project root is in python path (resolving symlinks like /usr/local/bin/gdrive-cli)
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
 from core.config import load_config, save_config, DEFAULT_MOUNT_POINT
 from core.db import MetadataDB
@@ -33,8 +33,8 @@ def cmd_status(args):
 
     for acc in accounts:
         print(f"Conta: {acc.get('email')} ({acc.get('display_name')})")
-        used_gb = acc.get("storage_used", 0) / (1024**3)
-        total_gb = acc.get("storage_total", 0) / (1024**3)
+        used_gb = (acc.get("storage_used") or 0) / (1024**3)
+        total_gb = (acc.get("storage_total") or 0) / (1024**3)
         if total_gb > 0:
             print(f"Armazenamento: {used_gb:.2f} GB de {total_gb:.2f} GB ({ (used_gb/total_gb)*100:.1f}%)")
     
@@ -78,7 +78,7 @@ def cmd_update(args):
         print("  NOVA VERSÃO OFICIAL DO GOOGLE DRIVE!   ")
         print("==========================================")
         print(f"Versão mais recente: {res['latest_version']}")
-        print(f"Tamanho do pacote: {res.get('size_bytes', 0) // (1024*1024)} MB")
+        print(f"Tamanho do pacote: {int(res.get('size_bytes') or 0) // (1024*1024)} MB")
         print(f"URL: {res.get('download_url')}")
         print(f"SHA-256: {res.get('sha256')}")
         print("==========================================")
@@ -104,9 +104,10 @@ def cmd_report(args):
     notes = getattr(args, "message", None) or "Relatório manual enviado via CLI"
     print(f"[CLI] Coletando diagnóstico do sistema e estado do Google Drive...")
     report = CrashReporter.generate_report(custom_notes=notes)
-    url = CrashReporter.report_issue(report)
-    print(f"[CLI] Relatório gerado! Abrindo para envio da Issue no GitHub:")
-    print(f"      {url}")
+    url = CrashReporter.report_issue(report, silent_background=False)
+    print("[CLI] Relatório gerado!")
+    if url:
+        print(f"      {url}")
 
 
 def cmd_upgrade(args):
@@ -120,7 +121,7 @@ def cmd_upgrade(args):
         applied = updater.apply_update(res)
         if applied:
             print("[CLI] Atualização aplicada com sucesso! Reiniciando serviço...")
-            updater.notify_user_and_restart(res)
+            updater.notify_user_and_restart(res, blocking=True)
     else:
         print("[CLI] O cliente já está na versão mais recente do GitHub.")
 
@@ -129,7 +130,14 @@ def cmd_set_path(args):
     cfg = load_config()
     changed = False
     if args.mount:
-        cfg["mount_point"] = os.path.abspath(os.path.expanduser(args.mount))
+        new_mp = os.path.abspath(os.path.expanduser(args.mount))
+        cfg["mount_point"] = new_mp
+        db = MetadataDB()
+        accs = db.get_accounts()
+        if accs:
+            if "account_mounts" not in cfg or not isinstance(cfg.get("account_mounts"), dict):
+                cfg["account_mounts"] = {}
+            cfg["account_mounts"][accs[0]["account_id"]] = new_mp
         print(f"[CLI] Ponto de montagem alterado para: {cfg['mount_point']}")
         changed = True
     if args.cache:
@@ -218,9 +226,184 @@ def cmd_activity(args):
         print(f"[{ts}] [{row['action_type']}] {row['item_name']} — {row['details']}")
 
 
+def cmd_shared(args):
+    db = MetadataDB()
+    accounts = db.get_accounts()
+    if not accounts:
+        print("[CLI] Nenhuma conta conectada.")
+        return
+    acc_id = getattr(args, "account", None) or accounts[0]["account_id"]
+
+    if args.action == "list":
+        items = db.get_shared_items(account_id=acc_id)
+        if not items:
+            print("[CLI] Nenhum arquivo ou pasta em 'Compartilhados comigo'.")
+            return
+        print(f"=== Compartilhados comigo ({len(items)} itens) ===")
+        for it in items:
+            kind = "📁" if it.get("is_directory") else "📄"
+            perm = "Editor" if (it.get("can_add_children") if it.get("is_directory") else it.get("can_edit")) else "Leitor"
+            who = it.get("sharing_user") or it.get("owner_name") or "-"
+            print(f"{kind} {it['name']}  |  {perm}  |  por: {who}  |  id={it['id']}")
+
+    elif args.action == "drives":
+        drives = db.get_shared_drives(account_id=acc_id)
+        if not drives:
+            print("[CLI] Nenhum Drive Compartilhado indexado para esta conta.")
+            return
+        print(f"=== Drives Compartilhados ({len(drives)}) ===")
+        for d in drives:
+            print(f"🏢 {d['name']}  |  id={d['id']}")
+
+    elif args.action == "permissions":
+        if not args.item_id:
+            print("Uso: gdrive-cli shared permissions <ITEM_ID>")
+            return
+        api = DriveAPI(AuthManager(), acc_id)
+        perms = api.list_permissions(args.item_id)
+        if not perms:
+            print("[CLI] Nenhuma permissão encontrada ou sem acesso para listar permissões.")
+            return
+        print(f"=== Permissões para {args.item_id} ===")
+        for p in perms:
+            who = p.get("emailAddress") or p.get("domain") or p.get("displayName") or p.get("type")
+            print(f"  [{p.get('id')}] tipo={p.get('type')} | papel={p.get('role')} | alvo={who}")
+
+    elif args.action == "share":
+        if not args.item_id:
+            print("Uso: gdrive-cli shared share <ITEM_ID> (--email user@dominio.com | --anyone) [--role reader|commenter|writer]")
+            return
+        api = DriveAPI(AuthManager(), acc_id)
+        if args.anyone:
+            res = api.create_permission(args.item_id, role=args.role, perm_type="anyone")
+        elif args.email:
+            res = api.create_permission(
+                args.item_id,
+                role=args.role,
+                perm_type="user",
+                email_address=args.email,
+                send_notification=not args.no_notify,
+            )
+        else:
+            print("[CLI] Informe --email <endereco> ou --anyone.")
+            return
+        if res and res.get("id"):
+            item = db.get_item(args.item_id)
+            link = api.get_web_link(args.item_id, is_directory=bool((item or {}).get("is_directory")))
+            print(f"[CLI] Compartilhamento criado (permission_id={res['id']}, role={res.get('role')}).")
+            print(f"      Link: {link}")
+        else:
+            print("[CLI] Falha ao criar permissão de compartilhamento.")
+
+    elif args.action == "unshare":
+        if not args.item_id or not args.permission_id:
+            print("Uso: gdrive-cli shared unshare <ITEM_ID> --permission-id <PERM_ID>")
+            return
+        api = DriveAPI(AuthManager(), acc_id)
+        ok = api.delete_permission(args.item_id, args.permission_id)
+        print("[CLI] Permissão revogada com sucesso." if ok else "[CLI] Falha ao revogar permissão.")
+
+    elif args.action == "shortcut":
+        if not args.item_id:
+            print("Uso: gdrive-cli shared shortcut <TARGET_ID> [--name Nome] [--parent-id root]")
+            return
+        api = DriveAPI(AuthManager(), acc_id)
+        created = api.create_shortcut(args.item_id, name=args.name, parent_id=args.parent_id or "root")
+        if created and created.get("id"):
+            print(f"[CLI] Atalho criado no Meu Drive: '{created.get('name')}' (id={created['id']})")
+        else:
+            print("[CLI] Falha ao criar atalho.")
+
+
+def cmd_trash(args):
+    db = MetadataDB()
+    accounts = db.get_accounts()
+    if not accounts:
+        print("[CLI] Nenhuma conta conectada.")
+        return
+    acc_id = getattr(args, "account", None) or accounts[0]["account_id"]
+
+    if args.action == "list":
+        items = db.get_trashed_items(account_id=acc_id, limit=100)
+        if not items:
+            print("[CLI] Lixeira vazia.")
+            return
+        print(f"=== Lixeira do Google Drive ({len(items)} itens) ===")
+        for it in items:
+            kind = "📁" if it.get("is_directory") else "📄"
+            print(f"{kind} {it['name']}  |  id={it['id']}")
+    elif args.action == "restore":
+        if not args.item_id:
+            print("Uso: gdrive-cli trash restore <ITEM_ID>")
+            return
+        api = DriveAPI(AuthManager(), acc_id)
+        if api.restore_file(args.item_id):
+            db.mark_tree_trashed(args.item_id, False)
+            print(f"[CLI] Item restaurado da Lixeira: {args.item_id}")
+        else:
+            print("[CLI] Falha ao restaurar item da Lixeira.")
+
+
+def cmd_starred(args):
+    db = MetadataDB()
+    accounts = db.get_accounts()
+    if not accounts:
+        print("[CLI] Nenhuma conta conectada.")
+        return
+    acc_id = getattr(args, "account", None) or accounts[0]["account_id"]
+
+    if args.action == "list":
+        items = db.get_starred_items(account_id=acc_id)
+        if not items:
+            print("[CLI] Nenhum item marcado com estrela.")
+            return
+        print(f"=== Com estrela ({len(items)} itens) ===")
+        for it in items:
+            kind = "📁" if it.get("is_directory") else "📄"
+            print(f"⭐ {kind} {it['name']}  |  id={it['id']}")
+    elif args.action in ("star", "unstar"):
+        if not args.item_id:
+            print(f"Uso: gdrive-cli starred {args.action} <ITEM_ID>")
+            return
+        flag = args.action == "star"
+        api = DriveAPI(AuthManager(), acc_id)
+        if api.set_starred(args.item_id, flag):
+            db.set_item_starred(args.item_id, flag)
+            print(f"[CLI] Item {'favoritado' if flag else 'desfavoritado'}: {args.item_id}")
+        else:
+            print("[CLI] Falha ao atualizar estrela.")
+
+
+def cmd_revisions(args):
+    db = MetadataDB()
+    accounts = db.get_accounts()
+    if not accounts:
+        print("[CLI] Nenhuma conta conectada.")
+        return
+    acc_id = getattr(args, "account", None) or accounts[0]["account_id"]
+    api = DriveAPI(AuthManager(), acc_id)
+
+    if args.action == "list":
+        revs = api.list_revisions(args.item_id)
+        if not revs:
+            print("[CLI] Nenhuma revisão encontrada para este item.")
+            return
+        print(f"=== Histórico de Versões ({len(revs)}) para {args.item_id} ===")
+        for r in revs:
+            who = (r.get("lastModifyingUser") or {}).get("emailAddress") or "-"
+            sz = r.get("size") or "?"
+            print(f"  rev={r.get('id')}  |  {r.get('modifiedTime')}  |  {sz} bytes  |  por: {who}")
+    elif args.action == "download":
+        if not args.rev_id or not args.out:
+            print("Uso: gdrive-cli revisions download <ITEM_ID> --rev-id <REV_ID> --out <CAMINHO>")
+            return
+        ok = api.download_revision(args.item_id, args.rev_id, args.out)
+        print(f"[CLI] Revisão salva em: {args.out}" if ok else "[CLI] Falha ao baixar revisão.")
+
+
 def cmd_audit(args):
     import subprocess
-    audit_script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "scripts", "audit_and_test.py")
+    audit_script = os.path.join(os.path.dirname(os.path.realpath(__file__)), "scripts", "audit_and_test.py")
     sys.exit(subprocess.call([sys.executable, audit_script]))
 
 
@@ -250,6 +433,35 @@ def main():
     p_ign = subparsers.add_parser("ignore", help="Gerencia regras de exclusão (.gitignore)")
     p_ign.add_argument("action", choices=["show", "add", "test"])
     p_ign.add_argument("pattern", nargs="?", default=None)
+
+    p_sh = subparsers.add_parser("shared", help="Gerencia arquivos/pastas compartilhados, Drives Compartilhados, permissões e atalhos")
+    p_sh.add_argument("action", choices=["list", "drives", "permissions", "share", "unshare", "shortcut"])
+    p_sh.add_argument("item_id", nargs="?", default=None, help="ID do arquivo/pasta no Google Drive")
+    p_sh.add_argument("--email", default=None, help="E-mail do destinatário para compartilhar")
+    p_sh.add_argument("--anyone", action="store_true", help="Compartilhar com qualquer pessoa com o link")
+    p_sh.add_argument("--role", choices=["reader", "commenter", "writer"], default="reader")
+    p_sh.add_argument("--permission-id", default=None, help="ID da permissão para revogar (unshare)")
+    p_sh.add_argument("--name", default=None, help="Nome opcional do atalho")
+    p_sh.add_argument("--parent-id", default="root", help="Pasta de destino do atalho")
+    p_sh.add_argument("--no-notify", action="store_true", help="Não enviar e-mail de notificação")
+    p_sh.add_argument("--account", default=None)
+
+    p_tr = subparsers.add_parser("trash", help="Lista ou restaura itens da Lixeira do Google Drive")
+    p_tr.add_argument("action", choices=["list", "restore"])
+    p_tr.add_argument("item_id", nargs="?", default=None)
+    p_tr.add_argument("--account", default=None)
+
+    p_st = subparsers.add_parser("starred", help="Gerencia itens marcados com estrela")
+    p_st.add_argument("action", choices=["list", "star", "unstar"])
+    p_st.add_argument("item_id", nargs="?", default=None)
+    p_st.add_argument("--account", default=None)
+
+    p_rv = subparsers.add_parser("revisions", help="Lista e baixa versões anteriores de arquivos")
+    p_rv.add_argument("action", choices=["list", "download"])
+    p_rv.add_argument("item_id", help="ID do arquivo no Google Drive")
+    p_rv.add_argument("--rev-id", default=None, help="ID da revisão para download")
+    p_rv.add_argument("--out", default=None, help="Arquivo local de destino")
+    p_rv.add_argument("--account", default=None)
 
     parser_rep = subparsers.add_parser("report", help="Gera diagnóstico e abre Issue para resolução de problemas")
     parser_rep.add_argument("-m", "--message", help="Mensagem ou descrição do problema observado (opcional)", default=None)
@@ -281,6 +493,14 @@ def main():
         cmd_conflicts(args)
     elif args.command == "activity":
         cmd_activity(args)
+    elif args.command == "shared":
+        cmd_shared(args)
+    elif args.command == "trash":
+        cmd_trash(args)
+    elif args.command == "starred":
+        cmd_starred(args)
+    elif args.command == "revisions":
+        cmd_revisions(args)
     elif args.command == "audit":
         cmd_audit(args)
     else:

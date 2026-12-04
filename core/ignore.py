@@ -93,7 +93,10 @@ class IgnoreRulesEngine:
                 if j == -1:
                     res.append(r"\[")
                 else:
-                    res.append(pattern[i:j + 1])
+                    cls_body = pattern[i + 1:j]
+                    if cls_body.startswith("!"):
+                        cls_body = "^" + cls_body[1:]
+                    res.append(f"[{cls_body}]")
                     i = j
             else:
                 res.append(re.escape(c))
@@ -122,6 +125,8 @@ class IgnoreRulesEngine:
             anchored = "/" in line
             if line.startswith("/"):
                 line = line.lstrip("/")
+            if not line:
+                continue
             try:
                 regex = self._glob_to_regex(line, anchored=anchored)
                 compiled.append((negated, dir_only, anchored, regex))
@@ -131,18 +136,28 @@ class IgnoreRulesEngine:
 
     def reload(self, force: bool = False):
         """Reload rules from disk if the file changed."""
-        lines = list(DEFAULT_IGNORE_PATTERNS) + list(self._extra_patterns)
-        if os.path.exists(self.rules_path):
-            try:
-                mtime = os.path.getmtime(self.rules_path)
-                if not force and mtime == self._mtime:
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            import threading
+            lock = threading.RLock()
+            self._lock = lock
+        with lock:
+            lines = list(DEFAULT_IGNORE_PATTERNS) + list(self._extra_patterns)
+            if os.path.exists(self.rules_path):
+                try:
+                    mtime = os.path.getmtime(self.rules_path)
+                    if not force and mtime == self._mtime:
+                        return
+                    with open(self.rules_path, "r", encoding="utf-8") as f:
+                        lines = f.readlines() + list(self._extra_patterns)
+                    self._mtime = mtime
+                except Exception:
+                    pass
+            else:
+                if not force and self._mtime == -1.0 and self._compiled:
                     return
-                with open(self.rules_path, "r", encoding="utf-8") as f:
-                    lines = f.readlines() + list(self._extra_patterns)
-                self._mtime = mtime
-            except Exception:
-                pass
-        self._compile_lines(lines)
+                self._mtime = -1.0
+            self._compile_lines(lines)
 
     def get_rules_text(self) -> str:
         self._ensure_default_file()
@@ -154,9 +169,8 @@ class IgnoreRulesEngine:
 
     def save_rules_text(self, text: str) -> bool:
         try:
-            os.makedirs(os.path.dirname(self.rules_path), exist_ok=True)
-            with open(self.rules_path, "w", encoding="utf-8") as f:
-                f.write(text)
+            from core.config import _atomic_write_text
+            _atomic_write_text(self.rules_path, text)
             self.reload(force=True)
             return True
         except Exception:

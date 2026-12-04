@@ -58,10 +58,17 @@ class GoogleDriveFUSE(Operations):
         self.root_mtime = self.mount_time
         self.open_files: Dict[int, Dict[str, Any]] = {}
         self.fh_counter = 1
+        self._synthetic_counter = 0
         self._fh_lock = threading.Lock()
         self._hydrated_dirs = set()
+        self._hydrated_lock = threading.Lock()
         self._trash_lock = threading.Lock()
         self._virtual_trash: Dict[str, Dict[str, Any]] = {}
+        self._path_cache_lock = threading.Lock()
+        self._path_cache: Dict[str, tuple] = {}
+        self._path_cache_ttl = 2.0
+        self._cached_email: Optional[str] = None
+        self._cached_email_ts: float = 0.0
         from core.ignore import IgnoreRulesEngine
         self.ignore_engine = IgnoreRulesEngine()
         self._icon_path = os.path.join(
@@ -115,6 +122,28 @@ class GoogleDriveFUSE(Operations):
         return None
 
     @staticmethod
+    def _effective_item_id(item: Dict[str, Any]) -> str:
+        """Return targetId for Google Drive shortcuts, otherwise item['id']."""
+        if item.get("mime_type") == "application/vnd.google-apps.shortcut" and item.get("shortcut_target_id"):
+            return item["shortcut_target_id"]
+        return item["id"]
+
+    @staticmethod
+    def _effective_mime(item: Dict[str, Any]) -> str:
+        """Return targetMimeType for Google Drive shortcuts, otherwise item['mime_type']."""
+        if item.get("mime_type") == "application/vnd.google-apps.shortcut" and item.get("shortcut_target_mime"):
+            return item["shortcut_target_mime"]
+        return item.get("mime_type", "")
+
+    @staticmethod
+    def _is_gdoc_mime(mime: str) -> bool:
+        """True for native Google Workspace files (Docs/Sheets/Slides/Forms), excluding folders and shortcuts."""
+        return (
+            mime.startswith("application/vnd.google-apps.")
+            and mime not in ("application/vnd.google-apps.folder", "application/vnd.google-apps.shortcut")
+        )
+
+    @staticmethod
     def _get_gdoc_extension(mime: str) -> str:
         if "spreadsheet" in mime:
             return ".gsheet"
@@ -124,8 +153,31 @@ class GoogleDriveFUSE(Operations):
             return ".gform"
         return ".gdoc"
 
+    def _get_account_email(self) -> str:
+        now = time.monotonic()
+        if self._cached_email is not None and (now - self._cached_email_ts) < 60.0:
+            return self._cached_email
+        email = ""
+        try:
+            from core.config import ACCOUNTS_FILE_PATH
+            if os.path.exists(ACCOUNTS_FILE_PATH):
+                with open(ACCOUNTS_FILE_PATH, "r", encoding="utf-8") as f:
+                    acc_data = json.load(f)
+                email = (acc_data.get(self.account_id) or {}).get("email", "")
+        except Exception:
+            pass
+        self._cached_email = email
+        self._cached_email_ts = now
+        return email
+
+    def _next_synthetic_id(self, prefix: str = "local") -> str:
+        with self._fh_lock:
+            self._synthetic_counter += 1
+            seq = self._synthetic_counter
+        return f"{prefix}_{int(time.time() * 1000)}_{seq}"
+
     def _build_gdoc_payload(self, item: Dict[str, Any]) -> bytes:
-        mime = item.get("mime_type", "")
+        mime = self._effective_mime(item)
         doc_type = "doc"
         if "spreadsheet" in mime:
             doc_type = "sheet"
@@ -134,7 +186,7 @@ class GoogleDriveFUSE(Operations):
         elif "form" in mime:
             doc_type = "form"
 
-        item_id = item.get("id", "")
+        item_id = self._effective_item_id(item)
         if doc_type == "doc":
             url = f"https://docs.google.com/document/d/{item_id}/edit"
         elif doc_type == "sheet":
@@ -146,15 +198,7 @@ class GoogleDriveFUSE(Operations):
         else:
             url = f"https://drive.google.com/open?id={item_id}"
 
-        email = ""
-        try:
-            from core.config import ACCOUNTS_FILE_PATH
-            if os.path.exists(ACCOUNTS_FILE_PATH):
-                with open(ACCOUNTS_FILE_PATH, "r", encoding="utf-8") as f:
-                    acc_data = json.load(f)
-                email = (acc_data.get(self.account_id) or {}).get("email", "")
-        except Exception:
-            pass
+        email = self._get_account_email()
 
         if "hl=" not in url:
             sep = "&" if "?" in url else "?"
@@ -174,12 +218,115 @@ class GoogleDriveFUSE(Operations):
         }
         return (json.dumps(payload, ensure_ascii=False) + "\n").encode("utf-8")
 
+    @staticmethod
+    def _strip_virtual_ext(part: str) -> str:
+        real_name = part
+        if not part.startswith("."):
+            for ext in (".gdoc", ".gsheet", ".gslides", ".gform", ".desktop"):
+                if part.endswith(ext):
+                    real_name = part[:-len(ext)]
+                    break
+        return real_name
+
+    def _lookup_child_in_parent(self, parent_id: str, part: str) -> Optional[Dict[str, Any]]:
+        real_name = self._strip_virtual_ext(part)
+        item = self.db.get_item_by_path(parent_id, real_name, account_id=self.account_id)
+        if not item and real_name != part:
+            item = self.db.get_item_by_path(parent_id, part, account_id=self.account_id)
+        if not item and " (" in real_name:
+            import re
+            m = re.match(r"^(.*?)\s*\(\d+\)(\.[^.]*)?$", real_name)
+            if m:
+                base_orig = m.group(1) + (m.group(2) or "")
+                item = self.db.get_item_by_path(parent_id, base_orig, account_id=self.account_id)
+        return item
+
+    def _invalidate_path_cache(self, path: Optional[str] = None):
+        with self._path_cache_lock:
+            if path is None:
+                self._path_cache.clear()
+            else:
+                self._path_cache.pop(path, None)
+                self._path_cache.pop(path.rstrip("/"), None)
+
     def _resolve_item(self, path: str) -> Optional[Dict[str, Any]]:
-        """Resolve a POSIX path (e.g. /Folder/Subfolder/file.pdf) to an item record in SQLite."""
+        """Resolve a POSIX path (My Drive, /Compartilhados comigo, /Drives compartilhados, or shortcuts) to SQLite."""
+        now_mono = time.monotonic()
+        with self._path_cache_lock:
+            cached = self._path_cache.get(path)
+            if cached is not None and (now_mono - cached[0]) <= self._path_cache_ttl:
+                return cached[1]
+
+        res = self._resolve_item_uncached(path)
+        if res is not None:
+            with self._path_cache_lock:
+                if len(self._path_cache) > 1024:
+                    self._path_cache.clear()
+                self._path_cache[path] = (now_mono, res)
+        return res
+
+    def _resolve_item_uncached(self, path: str) -> Optional[Dict[str, Any]]:
+        """Uncached POSIX path lookup against SQLite."""
         if path in ("/", ""):
-            return {"id": "root", "name": "root", "is_directory": 1, "size": 0, "modified_time": self.root_mtime}
+            return {
+                "id": "root",
+                "name": "root",
+                "is_directory": 1,
+                "size": 0,
+                "modified_time": self.root_mtime,
+                "can_add_children": 1,
+                "can_edit": 1,
+                "can_rename": 0,
+                "can_trash": 0,
+            }
         if path == "/Compartilhados comigo":
-            return {"id": "__shared__", "name": "Compartilhados comigo", "is_directory": 1, "size": 0, "modified_time": self.mount_time}
+            return {
+                "id": "__shared__",
+                "name": "Compartilhados comigo",
+                "is_directory": 1,
+                "size": 0,
+                "modified_time": self.mount_time,
+                "can_add_children": 0,
+                "can_edit": 0,
+                "can_rename": 0,
+                "can_trash": 0,
+            }
+        if path == "/Drives compartilhados":
+            return {
+                "id": "__shared_drives__",
+                "name": "Drives compartilhados",
+                "is_directory": 1,
+                "size": 0,
+                "modified_time": self.mount_time,
+                "can_add_children": 0,
+                "can_edit": 0,
+                "can_rename": 0,
+                "can_trash": 0,
+            }
+        if path == "/Com estrela":
+            return {
+                "id": "__starred__",
+                "name": "Com estrela",
+                "is_directory": 1,
+                "size": 0,
+                "modified_time": self.mount_time,
+                "can_add_children": 0,
+                "can_edit": 0,
+                "can_rename": 0,
+                "can_trash": 0,
+            }
+        if path == "/Lixeira":
+            return {
+                "id": "__trash_view__",
+                "name": "Lixeira",
+                "is_directory": 1,
+                "size": 0,
+                "modified_time": self.mount_time,
+                "can_add_children": 0,
+                "can_edit": 0,
+                "can_rename": 0,
+                "can_trash": 0,
+            }
         vdata = self._get_virtual_volume_file(path)
         if vdata is not None:
             return {
@@ -188,38 +335,107 @@ class GoogleDriveFUSE(Operations):
                 "is_directory": 0,
                 "size": len(vdata),
                 "modified_time": self.mount_time,
+                "can_edit": 0,
                 "_virtual_bytes": vdata,
             }
 
         parts = [p for p in path.strip("/").split("/") if p]
+        if not parts:
+            return None
+
         current_parent = "root"
-        if parts and parts[0] == "Compartilhados comigo":
-            current_parent = "__shared__"
-            parts = parts[1:]
         item = None
 
-        for part in parts:
-            # Handle Google Docs/Sheets/Slides virtual extension mapping (.gdoc, .gsheet, .gslides, .gform, .desktop)
-            real_name = part
-            if not part.startswith("."):
-                for ext in (".gdoc", ".gsheet", ".gslides", ".gform", ".desktop"):
-                    if part.endswith(ext):
-                        real_name = part[:-len(ext)]
-                        break
-
-            item = self.db.get_item_by_path(current_parent, real_name, account_id=self.account_id)
-            if not item:
-                # Fallback to direct name lookup
-                item = self.db.get_item_by_path(current_parent, part, account_id=self.account_id)
-            if not item and " (" in real_name:
+        # 1. /Compartilhados comigo/<shared_root>/<subpath...>
+        if parts[0] == "Compartilhados comigo":
+            subparts = parts[1:]
+            if not subparts:
+                return self._resolve_item("/Compartilhados comigo")
+            first = subparts[0]
+            real_first = self._strip_virtual_ext(first)
+            item = self.db.get_shared_item_by_name(self.account_id, real_first)
+            if not item and real_first != first:
+                item = self.db.get_shared_item_by_name(self.account_id, first)
+            if not item and " (" in real_first:
                 import re
-                m = re.match(r"^(.*?)\s*\(\d+\)(\.[^.]*)?$", real_name)
+                m = re.match(r"^(.*?)\s*\(\d+\)(\.[^.]*)?$", real_first)
                 if m:
                     base_orig = m.group(1) + (m.group(2) or "")
-                    item = self.db.get_item_by_path(current_parent, base_orig, account_id=self.account_id)
+                    item = self.db.get_shared_item_by_name(self.account_id, base_orig)
             if not item:
                 return None
-            current_parent = item["id"]
+            current_parent = self._effective_item_id(item)
+            parts = subparts[1:]
+
+        # 2. /Drives compartilhados/<drive_name>/<subpath...>
+        elif parts[0] == "Drives compartilhados":
+            subparts = parts[1:]
+            if not subparts:
+                return self._resolve_item("/Drives compartilhados")
+            drive = self.db.get_shared_drive_by_name(self.account_id, subparts[0])
+            if not drive:
+                return None
+            try:
+                dcaps = json.loads(drive.get("capabilities_json") or "{}")
+            except Exception:
+                dcaps = {}
+            drive_item = {
+                "id": drive["id"],
+                "name": drive["name"],
+                "is_directory": 1,
+                "drive_id": drive["id"],
+                "size": 0,
+                "modified_time": drive.get("updated_at") or self.mount_time,
+                "can_add_children": 1 if dcaps.get("canAddChildren", True) else 0,
+                "can_edit": 1 if dcaps.get("canEdit", True) else 0,
+                "can_rename": 0,
+                "can_trash": 0,
+                "_is_shared_drive_root": True,
+            }
+            if len(subparts) == 1:
+                return drive_item
+            item = drive_item
+            current_parent = drive["id"]
+            parts = subparts[1:]
+
+        # 2b. /Com estrela/<starred_item>/<subpath...>
+        elif parts[0] == "Com estrela":
+            subparts = parts[1:]
+            if not subparts:
+                return self._resolve_item_uncached("/Com estrela")
+            first = self._strip_virtual_ext(subparts[0])
+            item = self.db.get_starred_item_by_name(self.account_id, first)
+            if not item and first != subparts[0]:
+                item = self.db.get_starred_item_by_name(self.account_id, subparts[0])
+            if not item:
+                return None
+            current_parent = self._effective_item_id(item)
+            parts = subparts[1:]
+
+        # 2c. /Lixeira/<trashed_item> (read-only preview of Google Drive Trash)
+        elif parts[0] == "Lixeira":
+            subparts = parts[1:]
+            if not subparts:
+                return self._resolve_item_uncached("/Lixeira")
+            first = self._strip_virtual_ext(subparts[0])
+            item = self.db.get_trashed_item_by_name(self.account_id, first)
+            if not item and first != subparts[0]:
+                item = self.db.get_trashed_item_by_name(self.account_id, subparts[0])
+            if not item:
+                return None
+            item = dict(item)
+            item["can_edit"] = 0
+            item["can_add_children"] = 0
+            item["can_rename"] = 0
+            item["can_trash"] = 0
+            return item if len(subparts) == 1 else None
+
+        # 3. Traverse remaining path segments (following folder shortcuts transparently)
+        for part in parts:
+            item = self._lookup_child_in_parent(current_parent, part)
+            if not item:
+                return None
+            current_parent = self._effective_item_id(item)
 
         return item
 
@@ -264,8 +480,9 @@ class GoogleDriveFUSE(Operations):
         mtime = item.get("modified_time") or self.mount_time
 
         if item.get("is_directory"):
+            dir_mode = 0o755 if item.get("can_add_children", 1) else 0o555
             return {
-                "st_mode": stat.S_IFDIR | 0o755,
+                "st_mode": stat.S_IFDIR | dir_mode,
                 "st_nlink": 2,
                 "st_size": 4096,
                 "st_uid": uid,
@@ -275,15 +492,21 @@ class GoogleDriveFUSE(Operations):
                 "st_atime": mtime
             }
         else:
-            # If it's a native Google Workspace document, compute exact JSON descriptor size
-            mime = item.get("mime_type", "")
-            is_gdoc = mime.startswith("application/vnd.google-apps.")
+            # Resolve shortcut target metadata if this is a shortcut to a file
+            eff_item = item
+            if item.get("mime_type") == "application/vnd.google-apps.shortcut" and item.get("shortcut_target_id"):
+                target_item = self.db.get_item(item["shortcut_target_id"])
+                if target_item:
+                    eff_item = target_item
+
+            mime = self._effective_mime(eff_item)
+            is_gdoc = self._is_gdoc_mime(mime)
+            can_edit = eff_item.get("can_edit", 1) if eff_item is not item else item.get("can_edit", 1)
+            file_mode = 0o644 if can_edit else 0o444
             if is_gdoc:
                 size = len(self._build_gdoc_payload(item))
-                file_mode = 0o644
             else:
-                size = item.get("size") or 0
-                file_mode = 0o644
+                size = eff_item.get("size") or item.get("size") or 0
 
             return {
                 "st_mode": stat.S_IFREG | file_mode,
@@ -435,33 +658,81 @@ class GoogleDriveFUSE(Operations):
             raise FuseOSError(errno.ENOENT)
 
         dirents = [".", ".."]
+        if item["id"] == "__shared_drives__":
+            drives = self.db.get_shared_drives(account_id=self.account_id)
+            seen_drv = set()
+            for d in drives:
+                dname = (d.get("name") or d["id"]).replace("/", "／")
+                if dname not in seen_drv:
+                    seen_drv.add(dname)
+                    dirents.append(dname)
+            return dirents
+
+        effective_dir_id = self._effective_item_id(item)
         if item["id"] == "__shared__":
             children = self.db.get_shared_items(account_id=self.account_id)
+        elif item["id"] == "__starred__":
+            children = self.db.get_starred_items(account_id=self.account_id)
+        elif item["id"] == "__trash_view__":
+            children = self.db.get_trashed_items(account_id=self.account_id)
         else:
-            children = self.db.get_children(item["id"], account_id=self.account_id)
+            children = self.db.get_children(effective_dir_id, account_id=self.account_id)
             if item["id"] == "root":
-                try:
-                    if self.db.get_shared_items(account_id=self.account_id):
-                        dirents.append("Compartilhados comigo")
-                except Exception:
-                    pass
+                for vname, check_fn in (
+                    ("Compartilhados comigo", lambda: self.db.get_shared_items(account_id=self.account_id)),
+                    ("Drives compartilhados", lambda: self.db.get_shared_drives(account_id=self.account_id)),
+                    ("Com estrela", lambda: self.db.get_starred_items(account_id=self.account_id)),
+                    ("Lixeira", lambda: self.db.get_trashed_items(account_id=self.account_id, limit=1)),
+                ):
+                    try:
+                        if check_fn():
+                            dirents.append(vname)
+                    except Exception:
+                        pass
+
         # On-demand folder hydration if directory appears empty and hasn't been fetched yet
-        if not children and item["id"] not in self._hydrated_dirs and hasattr(self.api, "list_files"):
-            self._hydrated_dirs.add(item["id"])
+        should_hydrate = False
+        if (
+            not children
+            and not str(effective_dir_id).startswith("__")
+            and hasattr(self.api, "list_files")
+        ):
+            with self._hydrated_lock:
+                if effective_dir_id not in self._hydrated_dirs:
+                    self._hydrated_dirs.add(effective_dir_id)
+                    should_hydrate = True
+
+        if should_hydrate:
             try:
-                resp = self.api.list_files(q=f"'{item['id']}' in parents and trashed = false", page_size=200)
+                drv_id = item.get("drive_id") or ""
+                if drv_id and hasattr(self.api, "list_shared_drive_files"):
+                    resp = self.api.list_shared_drive_files(drv_id, parent_id=effective_dir_id, page_size=200)
+                else:
+                    resp = self.api.list_files(q=f"'{effective_dir_id}' in parents and trashed = false", page_size=200)
+                if getattr(self.api, "last_request_failed", False):
+                    with self._hydrated_lock:
+                        self._hydrated_dirs.discard(effective_dir_id)
                 files = resp.get("files", [])
                 if files:
                     now = int(time.time())
                     batch = []
                     for f in files:
-                        is_dir = 1 if f.get("mimeType") == "application/vnd.google-apps.folder" else 0
+                        fmime = f.get("mimeType", "")
+                        sdet = f.get("shortcutDetails") or {}
+                        st_id = sdet.get("targetId", "") or ""
+                        st_mime = sdet.get("targetMimeType", "") or ""
+                        is_dir = 1 if (
+                            fmime == "application/vnd.google-apps.folder"
+                            or (fmime == "application/vnd.google-apps.shortcut" and st_mime == "application/vnd.google-apps.folder")
+                        ) else 0
+                        caps = f.get("capabilities") or {}
+                        owned_by_me = 1 if f.get("ownedByMe", True) else 0
                         batch.append({
                             "id": f["id"],
                             "account_id": self.account_id,
                             "name": f["name"],
-                            "parent_id": item["id"],
-                            "mime_type": f.get("mimeType", ""),
+                            "parent_id": effective_dir_id,
+                            "mime_type": fmime,
                             "is_directory": is_dir,
                             "size": int(f.get("size", 0)),
                             "md5_checksum": f.get("md5Checksum", ""),
@@ -471,12 +742,25 @@ class GoogleDriveFUSE(Operations):
                             "is_trashed": 0,
                             "sync_status": "online_only",
                             "local_cache_path": None,
+                            "is_shared": 1 if f.get("shared") else 0,
+                            "shared_with_me": 0,
+                            "owned_by_me": owned_by_me,
+                            "can_edit": 1 if caps.get("canEdit", True) else 0,
+                            "can_add_children": 1 if caps.get("canAddChildren", True if is_dir else False) else 0,
+                            "can_trash": 1 if caps.get("canTrash", True) else 0,
+                            "can_rename": 1 if caps.get("canRename", True) else 0,
+                            "can_share": 1 if caps.get("canShare", True) else 0,
+                            "shortcut_target_id": st_id,
+                            "shortcut_target_mime": st_mime,
+                            "web_view_link": f.get("webViewLink", ""),
+                            "drive_id": f.get("driveId") or drv_id,
                             "thumbnail_link": f.get("thumbnailLink", ""),
                         })
                     self.db.upsert_items_batch(batch)
-                    children = self.db.get_children(item["id"], account_id=self.account_id)
+                    children = self.db.get_children(effective_dir_id, account_id=self.account_id)
             except Exception:
-                pass
+                with self._hydrated_lock:
+                    self._hydrated_dirs.discard(effective_dir_id)
 
         seen_names = set()
         display_names: Dict[str, str] = {}
@@ -486,9 +770,9 @@ class GoogleDriveFUSE(Operations):
             if "/" in name:
                 name = name.replace("/", "／")
             # Append native Google Workspace extension (.gdoc, .gsheet, .gslides, .gform) so Linux MIME opens the installed app
-            mime = child.get("mime_type", "")
-            if not child.get("is_directory") and mime.startswith("application/vnd.google-apps."):
-                ext = self._get_gdoc_extension(mime)
+            eff_mime = self._effective_mime(child)
+            if not child.get("is_directory") and self._is_gdoc_mime(eff_mime):
+                ext = self._get_gdoc_extension(eff_mime)
                 if not name.endswith(ext):
                     name = f"{name}{ext}"
 
@@ -534,11 +818,30 @@ class GoogleDriveFUSE(Operations):
         if not item:
             raise FuseOSError(errno.ENOENT)
 
+        wants_write = bool(flags & (os.O_WRONLY | os.O_RDWR))
+        if wants_write:
+            if str(item["id"]).startswith("__") or item.get("can_edit", 1) == 0:
+                raise FuseOSError(errno.EACCES)
+
+        write_buf = None
+        if wants_write:
+            if not (flags & os.O_TRUNC) and (item.get("size") or 0) > 0 and (item.get("size") or 0) <= 32 * 1024 * 1024:
+                try:
+                    existing = self.cache.read(self._effective_item_id(item), 0, int(item["size"]), int(item["size"]))
+                    write_buf = bytearray(existing)
+                except Exception:
+                    write_buf = bytearray()
+            else:
+                write_buf = bytearray()
+
         return self._alloc_fh({
             "item": item,
             "path": path,
             "flags": flags,
-            "write_buffer": bytearray() if (flags & (os.O_WRONLY | os.O_RDWR)) else None
+            "write_buffer": write_buf,
+            "dirty": False,
+            "is_new_file": False,
+            "lock": threading.Lock(),
         })
 
     def read(self, path: str, size: int, offset: int, fh: int) -> bytes:
@@ -565,16 +868,21 @@ class GoogleDriveFUSE(Operations):
             vdata = item["_virtual_bytes"]
             return vdata[offset:offset + size]
 
-        mime = item.get("mime_type", "")
+        eff_mime = self._effective_mime(item)
         # Google Docs/Sheets/Slides native JSON descriptor (associated with installed Google Workspace apps)
-        if mime.startswith("application/vnd.google-apps."):
+        if self._is_gdoc_mime(eff_mime):
             gdoc_bytes = self._build_gdoc_payload(item)
             return gdoc_bytes[offset:offset + size]
 
+        read_id = self._effective_item_id(item)
         total_size = item.get("size") or 0
+        if read_id != item["id"]:
+            target_item = self.db.get_item(read_id)
+            if target_item and target_item.get("size"):
+                total_size = target_item["size"]
         # Stream slice via Chunked Sparse Cache Manager
         try:
-            return self.cache.read(item["id"], offset, size, total_size)
+            return self.cache.read(read_id, offset, size, total_size)
         except OSError:
             raise FuseOSError(errno.EIO)
 
@@ -584,16 +892,22 @@ class GoogleDriveFUSE(Operations):
         if not file_info or file_info["write_buffer"] is None:
             raise FuseOSError(errno.EBADF)
 
-        buf = file_info["write_buffer"]
-        if offset > len(buf):
-            buf.extend(b"\0" * (offset - len(buf)))
-        buf[offset:offset + len(data)] = data
-        if file_info.get("is_virtual_trash"):
-            with self._trash_lock:
-                v_entry = self._virtual_trash.get(file_info["path"])
-                if v_entry is not None:
-                    v_entry["data"] = bytes(buf)
-                    v_entry["mtime"] = int(time.time())
+        fh_lock = file_info.get("lock")
+        if fh_lock is None:
+            fh_lock = threading.Lock()
+            file_info["lock"] = fh_lock
+        with fh_lock:
+            buf = file_info["write_buffer"]
+            if offset > len(buf):
+                buf.extend(b"\0" * (offset - len(buf)))
+            buf[offset:offset + len(data)] = data
+            file_info["dirty"] = True
+            if file_info.get("is_virtual_trash"):
+                with self._trash_lock:
+                    v_entry = self._virtual_trash.get(file_info["path"])
+                    if v_entry is not None:
+                        v_entry["data"] = bytes(buf)
+                        v_entry["mtime"] = int(time.time())
         return len(data)
 
     def flush(self, path: str, fh: int):
@@ -608,28 +922,39 @@ class GoogleDriveFUSE(Operations):
                     if v_entry is not None:
                         v_entry["data"] = bytes(file_info["write_buffer"])
             return
-        if file_info["write_buffer"] is not None and len(file_info["write_buffer"]) > 0:
-            item = file_info["item"]
-            data = bytes(file_info["write_buffer"])
-            # Clear buffer after committing so release() does not queue a duplicate upload
-            file_info["write_buffer"].clear()
-            rel_path = path.lstrip("/")
-            if self.ignore_engine.is_ignored(rel_path, is_dir=False):
+        fh_lock = file_info.get("lock")
+        if fh_lock is None:
+            fh_lock = threading.Lock()
+            file_info["lock"] = fh_lock
+        with fh_lock:
+            buf = file_info["write_buffer"]
+            if buf is None:
                 return
-            local_cache_path = self.cache.write_direct(item["id"], data)
-            try:
-                self.db.update_item_size(item["id"], len(data))
-            except Exception:
-                pass
-            is_new = str(item["id"]).startswith("local_")
-            self.db.queue_operation(
-                account_id=self.account_id,
-                op_type="upload_new" if is_new else "upload_modify",
-                item_id=item["id"],
-                source_path=local_cache_path,
-                target_path=item.get("parent_id", "root") if is_new else None,
-                total_bytes=len(data),
-            )
+            is_dirty = file_info.get("dirty", False)
+            should_commit = is_dirty or file_info.get("is_new_file", False)
+            if not should_commit:
+                return
+            item = file_info["item"]
+            data = bytes(buf)
+            file_info["dirty"] = False
+            file_info["is_new_file"] = False
+        rel_path = path.lstrip("/")
+        if self.ignore_engine.is_ignored(rel_path, is_dir=False):
+            return
+        local_cache_path = self.cache.write_direct(item["id"], data)
+        try:
+            self.db.update_item_size(item["id"], len(data))
+        except Exception:
+            pass
+        is_new = str(item["id"]).startswith("local_")
+        self.db.queue_operation(
+            account_id=self.account_id,
+            op_type="upload_new" if is_new else "upload_modify",
+            item_id=item["id"],
+            source_path=local_cache_path,
+            target_path=item.get("parent_id", "root") if is_new else None,
+            total_bytes=len(data),
+        )
 
     def release(self, path: str, fh: int):
         self.flush(path, fh)
@@ -659,14 +984,17 @@ class GoogleDriveFUSE(Operations):
         parent_item = self._resolve_item(parent_path)
         if not parent_item:
             raise FuseOSError(errno.ENOENT)
+        if str(parent_item["id"]).startswith("__") or parent_item.get("can_add_children", 1) == 0:
+            raise FuseOSError(errno.EACCES)
 
+        effective_parent_id = self._effective_item_id(parent_item)
         # Temporary client-side synthetic ID
-        new_id = f"local_{int(time.time() * 1000)}_{self.fh_counter}"
+        new_id = self._next_synthetic_id("local")
         new_item = {
             "id": new_id,
             "account_id": self.account_id,
             "name": name,
-            "parent_id": parent_item["id"],
+            "parent_id": effective_parent_id,
             "mime_type": "application/octet-stream",
             "is_directory": 0,
             "size": 0,
@@ -675,16 +1003,21 @@ class GoogleDriveFUSE(Operations):
             "created_time": int(time.time()),
             "is_pinned": 0,
             "is_trashed": 0,
+            "drive_id": parent_item.get("drive_id", ""),
             "sync_status": "syncing",
             "local_cache_path": None
         }
         self.db.upsert_item(new_item)
+        self._invalidate_path_cache()
 
         return self._alloc_fh({
             "item": new_item,
             "path": path,
             "flags": os.O_WRONLY | os.O_CREAT,
-            "write_buffer": bytearray()
+            "write_buffer": bytearray(),
+            "dirty": False,
+            "is_new_file": True,
+            "lock": threading.Lock(),
         })
 
     def mkdir(self, path: str, mode: int):
@@ -704,13 +1037,16 @@ class GoogleDriveFUSE(Operations):
         parent_item = self._resolve_item(parent_path)
         if not parent_item:
             raise FuseOSError(errno.ENOENT)
+        if str(parent_item["id"]).startswith("__") or parent_item.get("can_add_children", 1) == 0:
+            raise FuseOSError(errno.EACCES)
 
-        new_id = f"local_dir_{int(time.time() * 1000)}"
+        effective_parent_id = self._effective_item_id(parent_item)
+        new_id = self._next_synthetic_id("local_dir")
         new_dir = {
             "id": new_id,
             "account_id": self.account_id,
             "name": name,
-            "parent_id": parent_item["id"],
+            "parent_id": effective_parent_id,
             "mime_type": "application/vnd.google-apps.folder",
             "is_directory": 1,
             "size": 0,
@@ -719,10 +1055,12 @@ class GoogleDriveFUSE(Operations):
             "created_time": int(time.time()),
             "is_pinned": 0,
             "is_trashed": 0,
+            "drive_id": parent_item.get("drive_id", ""),
             "sync_status": "syncing",
             "local_cache_path": None
         }
         self.db.upsert_item(new_dir)
+        self._invalidate_path_cache()
         if not self.ignore_engine.is_ignored(path.lstrip("/"), is_dir=True):
             self.db.queue_operation(
                 account_id=self.account_id,
@@ -744,16 +1082,20 @@ class GoogleDriveFUSE(Operations):
         item = self._resolve_item(path)
         if not item:
             raise FuseOSError(errno.ENOENT)
-        if str(item["id"]).startswith("__"):
+        if str(item["id"]).startswith("__") or item.get("_is_shared_drive_root"):
+            raise FuseOSError(errno.EACCES)
+        if item.get("can_trash", 1) == 0 and item.get("owned_by_me", 1) == 0 and item.get("parent_id") != "root":
             raise FuseOSError(errno.EACCES)
 
         # Local-only synthetic items (never synced to Drive) are cleaned locally without Drive API calls
         if str(item["id"]).startswith("local_"):
             self.db.delete_synthetic_item(item["id"])
+            self._invalidate_path_cache()
             return
 
         # Optimistically mark trashed in SQLite immediately so Nautilus reflects deletion right away
         self.db.mark_tree_trashed(item["id"], True)
+        self._invalidate_path_cache()
         self.db.queue_operation(
             account_id=self.account_id,
             op_type="delete",
@@ -794,16 +1136,26 @@ class GoogleDriveFUSE(Operations):
         item = self._resolve_item(old_clean)
         if not item:
             raise FuseOSError(errno.ENOENT)
+        if str(item["id"]).startswith("__") or item.get("_is_shared_drive_root"):
+            raise FuseOSError(errno.EACCES)
         new_parent_path, new_name = os.path.split(new_clean)
         new_parent = self._resolve_item(new_parent_path)
         if not new_parent:
             raise FuseOSError(errno.ENOENT)
+        if str(new_parent["id"]).startswith("__"):
+            raise FuseOSError(errno.EACCES)
 
         old_parent_id = item.get("parent_id", "root")
-        new_parent_id = new_parent["id"]
+        new_parent_id = self._effective_item_id(new_parent)
+
+        if new_name != item.get("name") and item.get("can_rename", 1) == 0:
+            raise FuseOSError(errno.EACCES)
+        if old_parent_id != new_parent_id and new_parent.get("can_add_children", 1) == 0:
+            raise FuseOSError(errno.EACCES)
 
         # Update SQLite immediately so Nautilus reflects rename/move instantaneously
         self.db.update_item_name_and_parent(item["id"], new_name, new_parent_id)
+        self._invalidate_path_cache()
 
         if str(item["id"]).startswith("local_"):
             return
@@ -837,12 +1189,10 @@ def _sync_gtk_bookmark(mount_point: str = "", enable_bookmark: bool = True):
 
 def mount_fuse(mount_point: str, db, cache_manager, api, account_id: str, foreground: bool = False, volume_name: str = ""):
     """Mount the Google Drive FUSE filesystem on Ubuntu (with automatic fallback for AppArmor /run/media)."""
-    import subprocess
+    from core.config import unmount_fuse_path
     fallback_mount = os.path.expanduser(f"~/.cache/google-drive-linux/fuse_mnt_{account_id}")
-    subprocess.run(["fusermount3", "-uz", mount_point], stderr=subprocess.DEVNULL, check=False)
-    subprocess.run(["fusermount", "-uz", mount_point], stderr=subprocess.DEVNULL, check=False)
-    subprocess.run(["fusermount3", "-uz", fallback_mount], stderr=subprocess.DEVNULL, check=False)
-    subprocess.run(["fusermount", "-uz", fallback_mount], stderr=subprocess.DEVNULL, check=False)
+    unmount_fuse_path(mount_point, remove_if_empty=False)
+    unmount_fuse_path(fallback_mount, remove_if_empty=False)
 
     if os.path.islink(mount_point):
         try:

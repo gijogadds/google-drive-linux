@@ -4,6 +4,7 @@ Integrates with Ubuntu GNOME and KDE using AyatanaAppIndicator3 / GTK3.
 """
 import os
 import sys
+import threading
 import webbrowser
 import subprocess
 from typing import Optional, Any
@@ -11,6 +12,7 @@ from typing import Optional, Any
 # Graceful import of GTK and AppIndicator
 try:
     import gi
+    gi.require_version("Gdk", "3.0")
     gi.require_version("Gtk", "3.0")
     try:
         gi.require_version("AyatanaAppIndicator3", "0.1")
@@ -18,14 +20,23 @@ try:
     except (ValueError, ImportError):
         gi.require_version("AppIndicator3", "0.1")
         from gi.repository import AppIndicator3
-    from gi.repository import Gtk, GLib
+    from gi.repository import Gtk, Gdk, GLib
     HAS_GTK = True
 except Exception:
     HAS_GTK = False
 
 
+def _has_display() -> bool:
+    if not HAS_GTK:
+        return False
+    try:
+        return Gdk.Display.get_default() is not None
+    except Exception:
+        return False
+
+
 class DriveTrayIndicator:
-    def __init__(self, config: dict, db, sync_worker, omaha_updater, github_updater=None, on_open_settings=None, on_open_home=None):
+    def __init__(self, config: dict, db, sync_worker, omaha_updater, github_updater=None, on_open_settings=None, on_open_home=None, on_quit=None):
         self.config = config
         self.db = db
         self.sync_worker = sync_worker
@@ -33,32 +44,41 @@ class DriveTrayIndicator:
         self.github_updater = github_updater
         self.on_open_settings = on_open_settings
         self.on_open_home = on_open_home
+        self.on_quit = on_quit
         self.indicator = None
         self.menu = None
         self.status_item = None
         self.pause_item = None
         self._last_account_emails = None
         self._last_paused_state = None
+        self._gui_active = False
 
         assets_dir = os.path.join(os.path.dirname(os.path.dirname(__file__)), "assets", "icons")
         self.icon_active = os.path.join(assets_dir, "drive_logo_24px.svg")
         self.icon_syncing = os.path.join(assets_dir, "drive_logo_grey_20px.svg")
 
-        if HAS_GTK:
+        if _has_display():
             self._init_indicator()
+        elif HAS_GTK:
+            print("[Tray] Display gráfico ainda não disponível; executando em modo daemon sem bandeja.")
 
     def _init_indicator(self):
-        icon_path = self.icon_active if os.path.exists(self.icon_active) else "google-drive"
-        self.indicator = AppIndicator3.Indicator.new(
-            "google-drive-linux",
-            icon_path,
-            AppIndicator3.IndicatorCategory.APPLICATION_STATUS
-        )
-        self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
-        self.update_menu()
+        try:
+            icon_path = self.icon_active if os.path.exists(self.icon_active) else "google-drive"
+            self.indicator = AppIndicator3.Indicator.new(
+                "google-drive-linux",
+                icon_path,
+                AppIndicator3.IndicatorCategory.APPLICATION_STATUS
+            )
+            self.indicator.set_status(AppIndicator3.IndicatorStatus.ACTIVE)
+            self._gui_active = True
+            self.update_menu()
 
-        # Update status text in place without replacing the menu object (prevents menu blinking)
-        GLib.timeout_add_seconds(3, self._on_timer_tick)
+            # Update status text in place without replacing the menu object (prevents menu blinking)
+            GLib.timeout_add_seconds(3, self._on_timer_tick)
+        except Exception as e:
+            print(f"[Tray] Aviso ao inicializar ícone da bandeja: {e}")
+            self._gui_active = False
 
     def _on_timer_tick(self):
         if not HAS_GTK or self.menu is None:
@@ -88,7 +108,7 @@ class DriveTrayIndicator:
         return True
 
     def update_menu(self):
-        if not HAS_GTK:
+        if not self._gui_active or self.indicator is None:
             return
 
         menu = Gtk.Menu()
@@ -161,7 +181,7 @@ class DriveTrayIndicator:
 
         # 8. Quit
         quit_item = Gtk.MenuItem(label="❌ Encerrar")
-        quit_item.connect("activate", lambda _: Gtk.main_quit())
+        quit_item.connect("activate", lambda _: self.on_quit() if self.on_quit else Gtk.main_quit())
         menu.append(quit_item)
 
         menu.show_all()
@@ -182,52 +202,95 @@ class DriveTrayIndicator:
             self.on_open_settings()
 
     def _on_open_folder(self, _):
-        mount_pt = self.config.get("mount_point", os.path.expanduser("~/GoogleDrive"))
-        subprocess.Popen(["xdg-open", mount_pt])
+        try:
+            from core.config import get_account_mount_point, DEFAULT_MOUNT_POINT
+            accs = self.db.get_accounts() if self.db else []
+            if accs:
+                acc = accs[0]
+                mount_pt = get_account_mount_point(self.config, acc.get("account_id", ""), email=acc.get("email", ""))
+            else:
+                mount_pt = self.config.get("mount_point", DEFAULT_MOUNT_POINT)
+            subprocess.Popen(["xdg-open", mount_pt], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except Exception as e:
+            print(f"[Tray] Erro ao abrir pasta do Drive: {e}")
 
     def _on_check_updates(self, _):
-        if self.updater:
-            res = self.updater.check_update()
-            if res and res.get("has_update"):
-                dialog = Gtk.MessageDialog(
-                    message_type=Gtk.MessageType.INFO,
-                    buttons=Gtk.ButtonsType.OK,
-                    text=f"Nova versão oficial encontrada: {res['latest_version']}!"
-                )
-                dialog.format_secondary_text(f"Atualização disponível no CDN da Google.\nTamanho: {res.get('size_bytes', 0) // (1024*1024)} MB.")
-                dialog.run()
-                dialog.destroy()
-            else:
-                dialog = Gtk.MessageDialog(
-                    message_type=Gtk.MessageType.INFO,
-                    buttons=Gtk.ButtonsType.OK,
-                    text="Você já está com a versão mais recente do Google Drive."
-                )
-                dialog.run()
-                dialog.destroy()
+        if not self.updater:
+            return
+
+        def _worker():
+            try:
+                res = self.updater.check_update()
+            except Exception as e:
+                res = {"error": str(e)}
+
+            def _show():
+                if res and res.get("has_update"):
+                    dialog = Gtk.MessageDialog(
+                        message_type=Gtk.MessageType.INFO,
+                        buttons=Gtk.ButtonsType.OK,
+                        text=f"Nova versão oficial encontrada: {res['latest_version']}!"
+                    )
+                    size_mb = int(res.get("size_bytes") or 0) // (1024 * 1024)
+                    dialog.format_secondary_text(f"Atualização disponível no CDN da Google.\nTamanho: {size_mb} MB.")
+                    dialog.run()
+                    dialog.destroy()
+                else:
+                    dialog = Gtk.MessageDialog(
+                        message_type=Gtk.MessageType.INFO,
+                        buttons=Gtk.ButtonsType.OK,
+                        text="Você já está com a versão mais recente do Google Drive."
+                    )
+                    dialog.run()
+                    dialog.destroy()
+                return False
+
+            GLib.idle_add(_show)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_check_github_updates(self, _):
-        if self.github_updater:
-            res = self.github_updater.check_update()
-            if res and res.get("has_update"):
-                dialog = Gtk.MessageDialog(
-                    message_type=Gtk.MessageType.INFO,
-                    buttons=Gtk.ButtonsType.OK,
-                    text=f"Nova melhoria do cliente Linux disponível: {res['new_version']}!"
-                )
-                dialog.format_secondary_text(f"Atualização: {res.get('title')}\nAplicando atualização...")
-                dialog.run()
-                dialog.destroy()
-                self.github_updater.apply_update(res)
-                self.github_updater.notify_user_and_restart(res)
-            else:
-                dialog = Gtk.MessageDialog(
-                    message_type=Gtk.MessageType.INFO,
-                    buttons=Gtk.ButtonsType.OK,
-                    text="O programa Linux já está com as melhorias mais recentes do GitHub."
-                )
-                dialog.run()
-                dialog.destroy()
+        if not self.github_updater:
+            return
+
+        def _worker():
+            try:
+                res = self.github_updater.check_update()
+            except Exception:
+                res = None
+
+            def _show():
+                if res and res.get("has_update"):
+                    dialog = Gtk.MessageDialog(
+                        message_type=Gtk.MessageType.INFO,
+                        buttons=Gtk.ButtonsType.OK,
+                        text=f"Nova melhoria do cliente Linux disponível: {res['new_version']}!"
+                    )
+                    dialog.format_secondary_text(f"Atualização: {res.get('title')}\nAplicando atualização...")
+                    dialog.run()
+                    dialog.destroy()
+
+                    def _apply():
+                        try:
+                            if self.github_updater.apply_update(res):
+                                self.github_updater.notify_user_and_restart(res)
+                        except Exception as e:
+                            print(f"[GitHubUpdater] Erro ao aplicar atualização: {e}")
+
+                    threading.Thread(target=_apply, daemon=True).start()
+                else:
+                    dialog = Gtk.MessageDialog(
+                        message_type=Gtk.MessageType.INFO,
+                        buttons=Gtk.ButtonsType.OK,
+                        text="O programa Linux já está com as melhorias mais recentes do GitHub."
+                    )
+                    dialog.run()
+                    dialog.destroy()
+                return False
+
+            GLib.idle_add(_show)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _on_report_issue(self, _):
         from core.diagnostic import CrashReporter
@@ -235,7 +298,7 @@ class DriveTrayIndicator:
         CrashReporter.report_issue(report)
 
     def run(self):
-        if HAS_GTK:
+        if self._gui_active and HAS_GTK:
             Gtk.main()
         else:
             import time

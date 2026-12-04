@@ -2,8 +2,6 @@ const { app, BrowserWindow, session, shell, Menu } = require('electron');
 const path = require('path');
 const fs = require('fs');
 
-Menu.setApplicationMenu(null);
-
 // Parse CLI flags
 let targetUrl = '';
 let docType = 'doc';
@@ -63,14 +61,16 @@ async function initSession(ses) {
             const protocol = c.secure ? 'https://' : 'http://';
             const url = `${protocol}${domainClean}${pathClean}`;
 
+            const isHostCookie = typeof c.name === 'string' && c.name.startsWith('__Host-');
             const cookieObj = {
               url: url,
               name: c.name,
               value: c.value
             };
-            if (c.domain) cookieObj.domain = c.domain;
-            if (c.path) cookieObj.path = c.path;
-            if (typeof c.secure === 'boolean') cookieObj.secure = c.secure;
+            if (!isHostCookie && c.domain) cookieObj.domain = c.domain;
+            cookieObj.path = isHostCookie ? '/' : (c.path || '/');
+            if (isHostCookie) cookieObj.secure = true;
+            else if (typeof c.secure === 'boolean') cookieObj.secure = c.secure;
             if (typeof c.httpOnly === 'boolean') cookieObj.httpOnly = c.httpOnly;
             if (typeof c.expirationDate === 'number' && c.expirationDate > 0) {
               cookieObj.expirationDate = c.expirationDate;
@@ -82,6 +82,10 @@ async function initSession(ses) {
       }
     } catch (e) {
       console.error('Error seeding cookies:', e);
+    } finally {
+      try {
+        fs.unlinkSync(cookiesFile);
+      } catch (_) {}
     }
   }
 }
@@ -108,10 +112,19 @@ async function createWindow() {
   });
 
   win.webContents.setWindowOpenHandler(({ url }) => {
-    if (url.includes('docs.google.com') || url.includes('accounts.google.com') || url.includes('drive.google.com')) {
+    if (url === 'about:blank') {
       return { action: 'allow' };
     }
-    shell.openExternal(url);
+    try {
+      const parsed = new URL(url);
+      const allowedHosts = ['docs.google.com', 'accounts.google.com', 'drive.google.com'];
+      if (parsed.protocol === 'https:' && allowedHosts.includes(parsed.hostname.toLowerCase())) {
+        return { action: 'allow' };
+      }
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        shell.openExternal(url);
+      }
+    } catch (_) {}
     return { action: 'deny' };
   });
 
@@ -132,7 +145,7 @@ async function createWindow() {
     if (input.key === 'F11') {
       win.setFullScreen(!win.isFullScreen());
       event.preventDefault();
-    } else if (input.key === 'F5' || (input.control && input.key.toLowerCase() === 'r')) {
+    } else if (input.key === 'F5' || (input.control && input.shift && input.key.toLowerCase() === 'r')) {
       win.webContents.reload();
       event.preventDefault();
     } else if (input.control && (input.key.toLowerCase() === 'w' || input.key.toLowerCase() === 'q')) {
@@ -141,22 +154,27 @@ async function createWindow() {
     }
   });
 
-  if (targetUrl) {
-    win.loadURL(targetUrl);
-  } else {
-    const homes = {
-      sheet: 'https://docs.google.com/spreadsheets/u/0/',
-      spreadsheet: 'https://docs.google.com/spreadsheets/u/0/',
-      doc: 'https://docs.google.com/document/u/0/',
-      document: 'https://docs.google.com/document/u/0/',
-      slide: 'https://docs.google.com/presentation/u/0/',
-      presentation: 'https://docs.google.com/presentation/u/0/'
-    };
-    win.loadURL(homes[docType] || homes.doc);
-  }
+  const homes = {
+    sheet: 'https://docs.google.com/spreadsheets/u/0/',
+    spreadsheet: 'https://docs.google.com/spreadsheets/u/0/',
+    doc: 'https://docs.google.com/document/u/0/',
+    document: 'https://docs.google.com/document/u/0/',
+    slide: 'https://docs.google.com/presentation/u/0/',
+    presentation: 'https://docs.google.com/presentation/u/0/',
+    form: 'https://docs.google.com/forms/u/0/'
+  };
+  const destUrl = targetUrl || homes[docType] || homes.doc;
+  await win.loadURL(destUrl).catch((err) => {
+    console.error('Failed to load URL:', destUrl, err);
+  });
 }
 
-app.whenReady().then(createWindow);
+app.whenReady().then(() => {
+  Menu.setApplicationMenu(null);
+  return createWindow();
+}).catch((err) => {
+  console.error('Failed to start workspace runner:', err);
+});
 
 app.on('window-all-closed', () => {
   if (process.platform !== 'darwin') app.quit();

@@ -2,31 +2,133 @@
 Google Drive for Linux - SQLite Metadata & Sync State Database
 Replicates the architecture found in Google Drive's internal metadata_sqlite_db.
 """
+import atexit
 import sqlite3
 import contextlib
+import threading
 import time
 import os
+import weakref
 from typing import Optional, List, Dict, Any
 from core.config import METADATA_DB_PATH, ensure_directories
+
+
+_ALL_DB_INSTANCES: List[weakref.ref] = []
+_ALL_DB_LOCK = threading.Lock()
+_UNSET = object()
+
+
+def _close_all_tracked_dbs():
+    with _ALL_DB_LOCK:
+        for ref in list(_ALL_DB_INSTANCES):
+            db = ref()
+            if db is not None:
+                try:
+                    db.close_all()
+                except Exception:
+                    pass
+        _ALL_DB_INSTANCES.clear()
+
+
+atexit.register(_close_all_tracked_dbs)
 
 
 class MetadataDB:
     def __init__(self, db_path: str = METADATA_DB_PATH):
         ensure_directories()
         self.db_path = db_path
+        self._local = threading.local()
+        self._tracked_conns: Dict[int, sqlite3.Connection] = {}
+        self._tracked_lock = threading.Lock()
+        with _ALL_DB_LOCK:
+            _ALL_DB_INSTANCES.append(weakref.ref(self))
         self._init_db()
+
+    def _prune_dead_thread_conns(self):
+        """Close and remove tracked SQLite connections belonging to threads that have exited."""
+        alive_ids = {t.ident for t in threading.enumerate() if t.ident is not None}
+        with self._tracked_lock:
+            dead_ids = [tid for tid in self._tracked_conns if tid not in alive_ids]
+            for tid in dead_ids:
+                c = self._tracked_conns.pop(tid, None)
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:
+                        pass
+
+    def _get_thread_conn(self) -> sqlite3.Connection:
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            try:
+                conn.in_transaction
+                return conn
+            except sqlite3.ProgrammingError:
+                self._local.conn = None
+
+        if len(self._tracked_conns) > 16:
+            self._prune_dead_thread_conns()
+
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA busy_timeout=30000;")
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.execute("PRAGMA synchronous=NORMAL;")
+        conn.execute("PRAGMA foreign_keys=ON;")
+        conn.execute("PRAGMA temp_store=MEMORY;")
+        conn.execute("PRAGMA cache_size=-8000;")
+        self._local.conn = conn
+        tid = threading.get_ident()
+        with self._tracked_lock:
+            old_conn = self._tracked_conns.get(tid)
+            if old_conn is not None and old_conn is not conn:
+                try:
+                    old_conn.close()
+                except Exception:
+                    pass
+            self._tracked_conns[tid] = conn
+        return conn
+
+    def close_thread_connection(self):
+        conn = getattr(self._local, "conn", None)
+        tid = threading.get_ident()
+        with self._tracked_lock:
+            tracked = self._tracked_conns.pop(tid, None)
+        for c in {conn, tracked}:
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        self._local.conn = None
+
+    def close_all(self):
+        with self._tracked_lock:
+            for conn in list(self._tracked_conns.values()):
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+            self._tracked_conns.clear()
+        self._local.conn = None
+
+    def __del__(self):
+        try:
+            self.close_all()
+        except Exception:
+            pass
 
     @contextlib.contextmanager
     def _get_connection(self):
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
-        conn.row_factory = sqlite3.Row
+        conn = self._get_thread_conn()
         try:
-            conn.execute("PRAGMA journal_mode=WAL;")
-            conn.execute("PRAGMA synchronous=NORMAL;")
-            conn.execute("PRAGMA foreign_keys=ON;")
             yield conn
-        finally:
-            conn.close()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
 
     def _init_db(self):
         with self._get_connection() as conn:
@@ -165,16 +267,53 @@ class MetadataDB:
             );
             """)
 
+            # Shared Drives (Team Drives) Table
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS shared_drives (
+                id TEXT PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                name TEXT NOT NULL,
+                color_rgb TEXT DEFAULT '',
+                background_image_link TEXT DEFAULT '',
+                created_time INTEGER DEFAULT 0,
+                is_hidden INTEGER DEFAULT 0,
+                capabilities_json TEXT DEFAULT '{}',
+                updated_at INTEGER DEFAULT 0,
+                FOREIGN KEY (account_id) REFERENCES accounts(account_id) ON DELETE CASCADE
+            );
+            """)
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_shared_drives_account ON shared_drives(account_id);")
+
             # Safe non-destructive schema migrations for existing DBs
             existing_cols = {row[1] for row in cursor.execute("PRAGMA table_info(items)").fetchall()}
             for col_name, col_def in (
                 ("is_shared", "INTEGER DEFAULT 0"),
+                ("shared_with_me", "INTEGER DEFAULT 0"),
+                ("owned_by_me", "INTEGER DEFAULT 1"),
+                ("sharing_user", "TEXT DEFAULT ''"),
+                ("owner_name", "TEXT DEFAULT ''"),
+                ("can_edit", "INTEGER DEFAULT 1"),
+                ("can_add_children", "INTEGER DEFAULT 1"),
+                ("can_trash", "INTEGER DEFAULT 1"),
+                ("can_rename", "INTEGER DEFAULT 1"),
+                ("can_share", "INTEGER DEFAULT 1"),
+                ("shortcut_target_id", "TEXT DEFAULT ''"),
+                ("shortcut_target_mime", "TEXT DEFAULT ''"),
+                ("web_view_link", "TEXT DEFAULT ''"),
                 ("drive_id", "TEXT DEFAULT ''"),
                 ("is_starred", "INTEGER DEFAULT 0"),
                 ("thumbnail_link", "TEXT DEFAULT ''"),
             ):
                 if col_name not in existing_cols:
                     cursor.execute(f"ALTER TABLE items ADD COLUMN {col_name} {col_def};")
+
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_items_shared_with_me ON items(account_id, shared_with_me, is_trashed);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_items_drive_id ON items(account_id, drive_id, is_trashed);")
+
+            # Safe migration on operations table for persistent resumable upload sessions
+            existing_op_cols = {row[1] for row in cursor.execute("PRAGMA table_info(operations)").fetchall()}
+            if "session_url" not in existing_op_cols:
+                cursor.execute("ALTER TABLE operations ADD COLUMN session_url TEXT DEFAULT '';")
 
             conn.commit()
 
@@ -199,6 +338,18 @@ class MetadataDB:
             "sync_status": "online_only",
             "local_cache_path": None,
             "is_shared": 0,
+            "shared_with_me": 0,
+            "owned_by_me": 1,
+            "sharing_user": "",
+            "owner_name": "",
+            "can_edit": 1,
+            "can_add_children": 1,
+            "can_trash": 1,
+            "can_rename": 1,
+            "can_share": 1,
+            "shortcut_target_id": "",
+            "shortcut_target_mime": "",
+            "web_view_link": "",
             "drive_id": "",
             "is_starred": 0,
             "thumbnail_link": "",
@@ -216,12 +367,18 @@ class MetadataDB:
                 id, account_id, name, parent_id, mime_type, is_directory,
                 size, md5_checksum, modified_time, created_time,
                 is_pinned, is_trashed, sync_status, local_cache_path,
-                is_shared, drive_id, is_starred, thumbnail_link
+                is_shared, shared_with_me, owned_by_me, sharing_user, owner_name,
+                can_edit, can_add_children, can_trash, can_rename, can_share,
+                shortcut_target_id, shortcut_target_mime, web_view_link,
+                drive_id, is_starred, thumbnail_link
             ) VALUES (
                 :id, :account_id, :name, :parent_id, :mime_type, :is_directory,
                 :size, :md5_checksum, :modified_time, :created_time,
                 :is_pinned, :is_trashed, :sync_status, :local_cache_path,
-                :is_shared, :drive_id, :is_starred, :thumbnail_link
+                :is_shared, :shared_with_me, :owned_by_me, :sharing_user, :owner_name,
+                :can_edit, :can_add_children, :can_trash, :can_rename, :can_share,
+                :shortcut_target_id, :shortcut_target_mime, :web_view_link,
+                :drive_id, :is_starred, :thumbnail_link
             )
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
@@ -234,6 +391,18 @@ class MetadataDB:
                 is_pinned=MAX(items.is_pinned, excluded.is_pinned),
                 is_trashed=excluded.is_trashed,
                 is_shared=MAX(items.is_shared, excluded.is_shared),
+                shared_with_me=MAX(items.shared_with_me, excluded.shared_with_me),
+                owned_by_me=excluded.owned_by_me,
+                sharing_user=CASE WHEN excluded.sharing_user != '' THEN excluded.sharing_user ELSE items.sharing_user END,
+                owner_name=CASE WHEN excluded.owner_name != '' THEN excluded.owner_name ELSE items.owner_name END,
+                can_edit=excluded.can_edit,
+                can_add_children=excluded.can_add_children,
+                can_trash=excluded.can_trash,
+                can_rename=excluded.can_rename,
+                can_share=excluded.can_share,
+                shortcut_target_id=CASE WHEN excluded.shortcut_target_id != '' THEN excluded.shortcut_target_id ELSE items.shortcut_target_id END,
+                shortcut_target_mime=CASE WHEN excluded.shortcut_target_mime != '' THEN excluded.shortcut_target_mime ELSE items.shortcut_target_mime END,
+                web_view_link=CASE WHEN excluded.web_view_link != '' THEN excluded.web_view_link ELSE items.web_view_link END,
                 drive_id=CASE WHEN excluded.drive_id != '' THEN excluded.drive_id ELSE items.drive_id END,
                 is_starred=excluded.is_starred,
                 thumbnail_link=CASE WHEN excluded.thumbnail_link != '' THEN excluded.thumbnail_link ELSE items.thumbnail_link END,
@@ -326,22 +495,46 @@ class MetadataDB:
             }
 
     def get_relative_path(self, item_id: str) -> str:
-        """Reconstruct the relative path of an item inside its account mount (e.g. 'Pasta/Subpasta/arquivo.pdf')."""
+        """Reconstruct the relative path of an item inside its account mount (My Drive, Shared with Me, or Shared Drives)."""
         parts = []
         visited = set()
         curr_id = item_id
+        last_row = None
         with self._get_connection() as conn:
             cursor = conn.cursor()
             while curr_id and curr_id != "root" and curr_id not in visited and len(parts) < 30:
+                if curr_id == "__shared__":
+                    parts.append("Compartilhados comigo")
+                    break
                 visited.add(curr_id)
-                cursor.execute("SELECT name, parent_id, is_directory, mime_type FROM items WHERE id = ?", (curr_id,))
+                cursor.execute(
+                    "SELECT name, parent_id, is_directory, mime_type, shared_with_me, is_shared, owned_by_me, drive_id, shortcut_target_mime "
+                    "FROM items WHERE id = ?",
+                    (curr_id,),
+                )
                 row = cursor.fetchone()
                 if not row:
+                    # Check if curr_id is a Shared Drive root
+                    drow = cursor.execute("SELECT name FROM shared_drives WHERE id = ?", (curr_id,)).fetchone()
+                    if drow:
+                        parts.append(drow["name"].replace("/", "／"))
+                        parts.append("Drives compartilhados")
+                    elif last_row is not None:
+                        if last_row["drive_id"]:
+                            drow2 = cursor.execute("SELECT name FROM shared_drives WHERE id = ?", (last_row["drive_id"],)).fetchone()
+                            if drow2:
+                                parts.append(drow2["name"].replace("/", "／"))
+                                parts.append("Drives compartilhados")
+                        elif last_row["shared_with_me"] or (last_row["is_shared"] and not last_row["owned_by_me"]):
+                            parts.append("Compartilhados comigo")
                     break
+                last_row = row
                 name = row["name"]
                 if not parts:
                     mime = row["mime_type"] or ""
-                    if not row["is_directory"] and mime.startswith("application/vnd.google-apps."):
+                    if mime == "application/vnd.google-apps.shortcut":
+                        mime = row["shortcut_target_mime"] or ""
+                    if not row["is_directory"] and mime.startswith("application/vnd.google-apps.") and mime != "application/vnd.google-apps.folder":
                         if "spreadsheet" in mime:
                             ext = ".gsheet"
                         elif "presentation" in mime:
@@ -408,10 +601,10 @@ class MetadataDB:
                 """, (limit,))
             return [dict(row) for row in cursor.fetchall()]
 
-    def update_sync_status(self, item_id: str, status: str, local_cache_path: Optional[str] = None):
+    def update_sync_status(self, item_id: str, status: str, local_cache_path: Any = _UNSET):
         with self._get_connection() as conn:
             cursor = conn.cursor()
-            if local_cache_path:
+            if local_cache_path is not _UNSET:
                 cursor.execute("UPDATE items SET sync_status = ?, local_cache_path = ? WHERE id = ?", (status, local_cache_path, item_id))
             else:
                 cursor.execute("UPDATE items SET sync_status = ? WHERE id = ?", (status, item_id))
@@ -453,6 +646,28 @@ class MetadataDB:
             SET status = ?, bytes_transferred = ?, error_message = ?, updated_at = ?
             WHERE id = ?
             """, (status, bytes_transferred, error_message, now, op_id))
+            conn.commit()
+
+    def save_operation_session(self, op_id: int, session_url: str, bytes_transferred: int = 0):
+        """Persist resumable upload session URL & progress so interrupted uploads survive restarts."""
+        with self._get_connection() as conn:
+            now = int(time.time())
+            conn.execute(
+                "UPDATE operations SET session_url = ?, bytes_transferred = ?, updated_at = ? WHERE id = ?",
+                (session_url or "", int(bytes_transferred), now, op_id),
+            )
+            conn.commit()
+
+    def requeue_interrupted_operations(self, account_id: Optional[str] = None):
+        """Reset any 'running' operations left over from a crash/restart back to 'pending'."""
+        with self._get_connection() as conn:
+            if account_id:
+                conn.execute(
+                    "UPDATE operations SET status = 'pending' WHERE status = 'running' AND account_id = ?",
+                    (account_id,),
+                )
+            else:
+                conn.execute("UPDATE operations SET status = 'pending' WHERE status = 'running'")
             conn.commit()
 
     # --- Accounts ---
@@ -593,6 +808,12 @@ class MetadataDB:
         with self._get_connection() as conn:
             conn.execute("UPDATE items SET parent_id = ? WHERE parent_id = ?", (new_id, old_id))
             conn.execute("UPDATE operations SET item_id = ? WHERE item_id = ?", (new_id, old_id))
+            conn.execute("UPDATE operations SET target_path = ? WHERE target_path = ?", (new_id, old_id))
+            conn.execute("UPDATE operations SET source_path = ? WHERE source_path = ?", (new_id, old_id))
+            conn.execute(
+                "UPDATE operations SET source_path = REPLACE(source_path, ?, ?) WHERE source_path LIKE 'move:%'",
+                (old_id, new_id),
+            )
             conn.execute("DELETE FROM items WHERE id = ?", (old_id,))
             conn.commit()
 
@@ -613,14 +834,199 @@ class MetadataDB:
                     result.append(d)
             return result
 
+    # --- Shared with Me & Shared Drives ---
     def get_shared_items(self, account_id: str) -> List[Dict[str, Any]]:
+        """Return top-level items shared with the user (excluding My Drive items, Shared Drive items, and nested children)."""
+        with self._get_connection() as conn:
+            rows = conn.execute("""
+                SELECT i.* FROM items i
+                WHERE i.account_id = ?
+                  AND i.is_trashed = 0
+                  AND (i.drive_id = '' OR i.drive_id IS NULL)
+                  AND (
+                      i.parent_id = '__shared__'
+                      OR (
+                          (i.shared_with_me = 1 OR (i.is_shared = 1 AND i.owned_by_me = 0))
+                          AND (i.parent_id IS NULL OR i.parent_id = '' OR i.parent_id != 'root')
+                          AND NOT EXISTS (
+                              SELECT 1 FROM items p
+                              WHERE p.id = i.parent_id
+                                AND p.account_id = i.account_id
+                                AND p.is_trashed = 0
+                          )
+                      )
+                  )
+                ORDER BY i.is_directory DESC, i.name ASC
+            """, (account_id,)).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_shared_item_by_name(self, account_id: str, name: str) -> Optional[Dict[str, Any]]:
+        """Resolve a top-level item inside '/Compartilhados comigo' by display name (independent of raw parent_id)."""
+        names_to_try = [name]
+        if "／" in name:
+            names_to_try.append(name.replace("／", "/"))
+        if "/" in name:
+            names_to_try.append(name.replace("/", "／"))
+
+        with self._get_connection() as conn:
+            for try_name in names_to_try:
+                row = conn.execute("""
+                    SELECT i.* FROM items i
+                    WHERE i.account_id = ?
+                      AND i.name = ?
+                      AND i.is_trashed = 0
+                      AND (i.drive_id = '' OR i.drive_id IS NULL)
+                      AND (
+                          i.parent_id = '__shared__'
+                          OR (
+                              (i.shared_with_me = 1 OR (i.is_shared = 1 AND i.owned_by_me = 0))
+                              AND (i.parent_id IS NULL OR i.parent_id = '' OR i.parent_id != 'root')
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM items p
+                                  WHERE p.id = i.parent_id
+                                    AND p.account_id = i.account_id
+                                    AND p.is_trashed = 0
+                              )
+                          )
+                      )
+                    ORDER BY i.is_directory DESC, i.modified_time DESC
+                    LIMIT 1
+                """, (account_id, try_name)).fetchone()
+                if row:
+                    return dict(row)
+        return None
+
+    def upsert_shared_drives(self, account_id: str, drives: List[Dict[str, Any]]):
+        """Insert or update Shared Drives (Team Drives) for an account."""
+        if not drives:
+            return
+        import json as _json
+        now = int(time.time())
+        batch = []
+        for d in drives:
+            caps = d.get("capabilities")
+            caps_json = _json.dumps(caps) if isinstance(caps, dict) else (d.get("capabilities_json") or "{}")
+            batch.append({
+                "id": d["id"],
+                "account_id": account_id,
+                "name": d.get("name") or d["id"],
+                "color_rgb": d.get("colorRgb", d.get("color_rgb", "")),
+                "background_image_link": d.get("backgroundImageLink", d.get("background_image_link", "")),
+                "created_time": int(d.get("created_time") or 0),
+                "is_hidden": 1 if (d.get("hidden") or d.get("is_hidden")) else 0,
+                "capabilities_json": caps_json,
+                "updated_at": now,
+            })
+        with self._get_connection() as conn:
+            conn.executemany("""
+                INSERT INTO shared_drives (
+                    id, account_id, name, color_rgb, background_image_link,
+                    created_time, is_hidden, capabilities_json, updated_at
+                ) VALUES (
+                    :id, :account_id, :name, :color_rgb, :background_image_link,
+                    :created_time, :is_hidden, :capabilities_json, :updated_at
+                )
+                ON CONFLICT(id) DO UPDATE SET
+                    name=excluded.name,
+                    color_rgb=CASE WHEN excluded.color_rgb != '' THEN excluded.color_rgb ELSE shared_drives.color_rgb END,
+                    background_image_link=CASE WHEN excluded.background_image_link != '' THEN excluded.background_image_link ELSE shared_drives.background_image_link END,
+                    is_hidden=excluded.is_hidden,
+                    capabilities_json=CASE WHEN excluded.capabilities_json != '{}' THEN excluded.capabilities_json ELSE shared_drives.capabilities_json END,
+                    updated_at=excluded.updated_at;
+            """, batch)
+            conn.commit()
+
+    def get_shared_drives(self, account_id: str, include_hidden: bool = False) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            if include_hidden:
+                rows = conn.execute(
+                    "SELECT * FROM shared_drives WHERE account_id = ? ORDER BY name ASC",
+                    (account_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM shared_drives WHERE account_id = ? AND is_hidden = 0 ORDER BY name ASC",
+                    (account_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_shared_drive(self, drive_id: str) -> Optional[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            row = conn.execute("SELECT * FROM shared_drives WHERE id = ?", (drive_id,)).fetchone()
+            return dict(row) if row else None
+
+    def get_shared_drive_by_name(self, account_id: str, name: str) -> Optional[Dict[str, Any]]:
+        names_to_try = [name]
+        if "／" in name:
+            names_to_try.append(name.replace("／", "/"))
+        if "/" in name:
+            names_to_try.append(name.replace("/", "／"))
+        with self._get_connection() as conn:
+            for try_name in names_to_try:
+                row = conn.execute(
+                    "SELECT * FROM shared_drives WHERE account_id = ? AND name = ? AND is_hidden = 0 LIMIT 1",
+                    (account_id, try_name),
+                ).fetchone()
+                if row:
+                    return dict(row)
+        return None
+
+    # --- Starred & Trashed Views ---
+    def get_starred_items(self, account_id: str) -> List[Dict[str, Any]]:
         with self._get_connection() as conn:
             rows = conn.execute("""
                 SELECT * FROM items
-                WHERE account_id = ? AND is_shared = 1 AND is_trashed = 0
+                WHERE account_id = ? AND is_starred = 1 AND is_trashed = 0
                 ORDER BY is_directory DESC, name ASC
             """, (account_id,)).fetchall()
             return [dict(r) for r in rows]
+
+    def get_starred_item_by_name(self, account_id: str, name: str) -> Optional[Dict[str, Any]]:
+        names_to_try = [name]
+        if "／" in name:
+            names_to_try.append(name.replace("／", "/"))
+        if "/" in name:
+            names_to_try.append(name.replace("/", "／"))
+        with self._get_connection() as conn:
+            for try_name in names_to_try:
+                row = conn.execute(
+                    "SELECT * FROM items WHERE account_id = ? AND name = ? AND is_starred = 1 AND is_trashed = 0 ORDER BY is_directory DESC LIMIT 1",
+                    (account_id, try_name),
+                ).fetchone()
+                if row:
+                    return dict(row)
+        return None
+
+    def get_trashed_items(self, account_id: str, limit: int = 200) -> List[Dict[str, Any]]:
+        with self._get_connection() as conn:
+            rows = conn.execute("""
+                SELECT * FROM items
+                WHERE account_id = ? AND is_trashed = 1
+                ORDER BY modified_time DESC, name ASC
+                LIMIT ?
+            """, (account_id, limit)).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_trashed_item_by_name(self, account_id: str, name: str) -> Optional[Dict[str, Any]]:
+        names_to_try = [name]
+        if "／" in name:
+            names_to_try.append(name.replace("／", "/"))
+        if "/" in name:
+            names_to_try.append(name.replace("/", "／"))
+        with self._get_connection() as conn:
+            for try_name in names_to_try:
+                row = conn.execute(
+                    "SELECT * FROM items WHERE account_id = ? AND name = ? AND is_trashed = 1 ORDER BY modified_time DESC LIMIT 1",
+                    (account_id, try_name),
+                ).fetchone()
+                if row:
+                    return dict(row)
+        return None
+
+    def set_item_starred(self, item_id: str, starred: bool = True):
+        with self._get_connection() as conn:
+            conn.execute("UPDATE items SET is_starred = ? WHERE id = ?", (1 if starred else 0, item_id))
+            conn.commit()
 
     # --- Conflicts ---
     def record_conflict(

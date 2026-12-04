@@ -205,21 +205,54 @@ gdrive-cli ignore test app/node_modules/pacote/index.js
 gdrive-cli conflicts
 gdrive-cli activity
 
-# Auditoria completa (sintaxe + 15 testes + ambiente ao vivo)
+# Pastas e arquivos compartilhados, Drives Compartilhados, permissões e atalhos
+gdrive-cli shared list
+gdrive-cli shared drives
+gdrive-cli shared permissions <ITEM_ID>
+gdrive-cli shared share <ITEM_ID> --email colega@empresa.com --role writer
+gdrive-cli shared share <ITEM_ID> --anyone --role reader
+gdrive-cli shared unshare <ITEM_ID> --permission-id <PERM_ID>
+gdrive-cli shared shortcut <TARGET_ID>
+
+# Favoritos (Com estrela), Lixeira e Histórico de Versões
+gdrive-cli starred list
+gdrive-cli starred star <ITEM_ID>
+gdrive-cli trash list
+gdrive-cli trash restore <ITEM_ID>
+gdrive-cli revisions list <ITEM_ID>
+gdrive-cli revisions download <ITEM_ID> --rev-id <REV_ID> --out ~/versao_anterior.pdf
+
+# Auditoria completa (sintaxe + testes + ambiente ao vivo)
 gdrive-cli audit
 
 # Atualizações (Canal 1 Google Omaha / Canal 2 GitHub)
 gdrive-cli update
 gdrive-cli upgrade
 
-# Diagnóstico / Relatar problema e Servidor MCP
+# Diagnóstico / Relatar problema e Servidor MCP (8 ferramentas de IA)
 gdrive-cli report -m "Descrição do problema"
 gdrive-cli mcp
 ```
 
 ---
 
-## 13. Guia de Desinstalação
+## 13. Compartilhamento Avançado, Drives Compartilhados & Performance
+
+- **Pastas Virtuais Nativas no FUSE**:
+  - `/Compartilhados comigo` (isolado do *Meu Drive*, paginação completa e permissões POSIX reais `0o555`/`0o444` para itens somente leitura).
+  - `/Drives compartilhados/<Nome do Drive>` (*Team Drives*) com hidratação sob demanda.
+  - `/Com estrela` e `/Lixeira` (navegáveis diretamente no gerenciador de arquivos).
+  - **Atalhos do Google Drive (`application/vnd.google-apps.shortcut`)** resolvidos de forma transparente (pastas navegáveis, Docs abrindo pelo `targetId` e arquivos binários em streaming).
+- **Janelas Nativas GTK3 & Nautilus Multi-Conta**:
+  - Aba **👥 Compartilhados**, aba **🗑️ Lixeira** (restauração em 1 clique), diálogo **Compartilhar / Gerenciar permissões** (`ui/share_dialog.py`) e diálogo **Histórico de versões** (`ui/revisions_dialog.py`), todos integrados ao clique direito do Nautilus com isolamento por conta montada.
+- **Motor de Alta Performance**:
+  - **Token Bucket Rate Limiter + Cooldown compartilhado** por conta + **Pool HTTP/TLS Keep-Alive (`urllib3`)** + **Limite de banda configurável** (`upload_limit_kbps` / `download_limit_kbps`).
+  - **Conexões SQLite thread-local persistentes** + **Cache LRU de caminhos no VFS** + **Read-ahead assíncrono** no streaming de blocos.
+  - **Uploads resumíveis recuperáveis após reinício** (sessão persistida no SQLite) e **`LinuxInotifyWatcher`** em tempo real no `LocalSyncWorker`.
+
+---
+
+## 14. Guia de Desinstalação
 
 ```bash
 cd google-drive-linux

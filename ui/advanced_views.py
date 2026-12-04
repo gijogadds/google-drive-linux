@@ -462,14 +462,24 @@ if HAS_GTK:
             grid.attach(cb_exp, 1, 4, 2, 1)
 
             dlg.show_all()
-            resp = dlg.run()
-            if resp == Gtk.ResponseType.OK:
-                local_path = ent_loc.get_text().strip()
-                acc_id = cb_acc.get_active_id() or accounts[0]["account_id"]
-                cloud_id = cb_cloud.get_active_id() or "root"
-                mode = cb_mode.get_active_id() or "TWO_WAY"
-                exp_mode = cb_exp.get_active_id() or "LINK"
-                if local_path:
+            local_path = ""
+            acc_id = accounts[0]["account_id"]
+            cloud_id = "root"
+            mode = "TWO_WAY"
+            exp_mode = "LINK"
+            try:
+                resp = dlg.run()
+                if resp == Gtk.ResponseType.OK:
+                    local_path = ent_loc.get_text().strip()
+                    acc_id = cb_acc.get_active_id() or accounts[0]["account_id"]
+                    cloud_id = cb_cloud.get_active_id() or "root"
+                    mode = cb_mode.get_active_id() or "TWO_WAY"
+                    exp_mode = cb_exp.get_active_id() or "LINK"
+            finally:
+                dlg.destroy()
+
+            if local_path:
+                try:
                     os.makedirs(os.path.expanduser(local_path), exist_ok=True)
                     self.db.upsert_local_sync_rule(
                         account_id=acc_id,
@@ -480,7 +490,16 @@ if HAS_GTK:
                         enabled=True,
                     )
                     self.refresh()
-            dlg.destroy()
+                except Exception as e:
+                    err = Gtk.MessageDialog(
+                        transient_for=self._get_parent(),
+                        message_type=Gtk.MessageType.ERROR,
+                        buttons=Gtk.ButtonsType.OK,
+                        text="Não foi possível adicionar a pasta local",
+                    )
+                    err.format_secondary_text(str(e))
+                    err.run()
+                    err.destroy()
 
 
     class IgnoreRulesPage(Gtk.Box):
@@ -837,3 +856,401 @@ if HAS_GTK:
             self.config["missing_file_behavior"] = self.cb_missing.get_active_id() or DEFAULT_MISSING_FILE_BEHAVIOR
             save_config(self.config)
             self.feedback_lbl.set_markup("<span foreground='#2e7d32'><b>✅ Políticas de conflito e proteção salvas!</b></span>")
+
+    class SharedItemsPage(Gtk.Box):
+        """Native GTK3 view for 'Compartilhados comigo' and 'Drives compartilhados'."""
+
+        def __init__(self, db, config: Dict[str, Any], parent_window_getter=None, api=None):
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            self.db = db
+            self.config = config
+            self._get_parent = parent_window_getter or (lambda: None)
+            self.api = api
+            self._filter_text = ""
+
+            self.set_margin_top(20)
+            self.set_margin_bottom(20)
+            self.set_margin_start(25)
+            self.set_margin_end(25)
+
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            title = Gtk.Label()
+            title.set_markup("<span size='x-large' weight='bold'>👥 Compartilhados comigo e Drives compartilhados</span>")
+            title.set_alignment(0, 0.5)
+            hdr.pack_start(title, True, True, 0)
+
+            btn_refresh = Gtk.Button(label="🔄 Atualizar")
+            btn_refresh.connect("clicked", lambda _: self.refresh())
+            hdr.pack_end(btn_refresh, False, False, 0)
+            self.pack_start(hdr, False, False, 0)
+
+            sub = Gtk.Label(
+                label="Acesse pastas e arquivos compartilhados diretamente no seu sistema de arquivos Linux, "
+                      "crie atalhos no Meu Drive ou abra no navegador."
+            )
+            sub.set_line_wrap(True)
+            sub.set_alignment(0, 0.5)
+            sub.set_opacity(0.78)
+            self.pack_start(sub, False, False, 0)
+
+            # Quick action bar + filter
+            bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            self.search_entry = Gtk.SearchEntry()
+            self.search_entry.set_placeholder_text("Filtrar por nome ou remetente...")
+            self.search_entry.set_hexpand(True)
+            self.search_entry.connect("search-changed", self._on_filter_changed)
+            bar.pack_start(self.search_entry, True, True, 0)
+
+            btn_open_shared = Gtk.Button(label="📂 Abrir 'Compartilhados comigo'")
+            btn_open_shared.connect("clicked", lambda _: self._open_local_subdir("Compartilhados comigo"))
+            bar.pack_start(btn_open_shared, False, False, 0)
+
+            btn_open_drives = Gtk.Button(label="🏢 Abrir 'Drives compartilhados'")
+            btn_open_drives.connect("clicked", lambda _: self._open_local_subdir("Drives compartilhados"))
+            bar.pack_start(btn_open_drives, False, False, 0)
+            self.pack_start(bar, False, False, 0)
+
+            self.feedback_lbl = Gtk.Label(label="")
+            self.feedback_lbl.set_alignment(0, 0.5)
+            self.pack_start(self.feedback_lbl, False, False, 0)
+
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_vexpand(True)
+
+            self.content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            scroll.add(self.content_box)
+            self.pack_start(scroll, True, True, 0)
+
+            self.refresh()
+
+        def _get_active_account_id(self) -> str:
+            accounts = self.db.get_accounts()
+            return accounts[0]["account_id"] if accounts else ""
+
+        def _get_active_mount_point(self) -> str:
+            acc_id = self._get_active_account_id()
+            acc_mounts = self.config.get("account_mounts") or {}
+            mp = acc_mounts.get(acc_id) or self.config.get("mount_point") or os.path.expanduser("~/GoogleDrive")
+            return os.path.expanduser(mp)
+
+        def _open_local_subdir(self, subdir: str):
+            target = os.path.join(self._get_active_mount_point(), subdir)
+            if os.path.exists(target):
+                try:
+                    subprocess.Popen(["xdg-open", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except Exception as e:
+                    self.feedback_lbl.set_markup(f"<span foreground='#c62828'>Erro ao abrir pasta: {GLib.markup_escape_text(str(e))}</span>")
+            else:
+                self.feedback_lbl.set_markup(
+                    f"<span foreground='#e65100'>Pasta local ainda não disponível em {GLib.markup_escape_text(target)}.</span>"
+                )
+
+        def _on_filter_changed(self, entry):
+            self._filter_text = (entry.get_text() or "").strip().lower()
+            self.refresh()
+
+        @staticmethod
+        def _item_web_link(item: Dict[str, Any]) -> str:
+            wlink = (item.get("web_view_link") or "").strip()
+            if wlink:
+                return wlink
+            eff_id = item.get("shortcut_target_id") or item["id"]
+            if item.get("is_directory"):
+                return f"https://drive.google.com/drive/folders/{eff_id}?usp=sharing"
+            return f"https://drive.google.com/file/d/{eff_id}/view?usp=sharing"
+
+        def _copy_link(self, url: str):
+            from ui.share_dialog import copy_to_clipboard
+            if copy_to_clipboard(url):
+                self.feedback_lbl.set_markup("<span foreground='#2e7d32'><b>✅ Link copiado para a área de transferência!</b></span>")
+            else:
+                self.feedback_lbl.set_markup("<span foreground='#e65100'>Não foi possível copiar o link.</span>")
+
+        def _open_share_dialog(self, item: Dict[str, Any]):
+            target_id = item.get("shortcut_target_id") or item["id"]
+            acc_id = self._get_active_account_id()
+            try:
+                from core.auth import AuthManager
+                from core.api import DriveAPI
+                from ui.share_dialog import ShareDialog
+                api = self.api or DriveAPI(AuthManager(), acc_id)
+                dlg = ShareDialog(
+                    self._get_parent(),
+                    api,
+                    item_id=target_id,
+                    item_name=item.get("name", target_id),
+                    is_directory=bool(item.get("is_directory")),
+                    web_view_link=item.get("web_view_link", ""),
+                )
+                dlg.run()
+                dlg.destroy()
+            except Exception as e:
+                self.feedback_lbl.set_markup(
+                    f"<span foreground='#c62828'>Erro ao abrir permissões: {GLib.markup_escape_text(str(e))}</span>"
+                )
+
+        def _create_shortcut(self, item: Dict[str, Any]):
+            target_id = item.get("shortcut_target_id") or item["id"]
+            cli = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "gdrive-cli")
+            if not os.path.exists(cli):
+                cli = "gdrive-cli"
+            try:
+                subprocess.Popen([cli, "shared", "shortcut", target_id])
+                self.feedback_lbl.set_markup(
+                    f"<span foreground='#2e7d32'><b>🔗 Criando atalho de '{GLib.markup_escape_text(item.get('name', ''))}' no Meu Drive...</b></span>"
+                )
+            except Exception as e:
+                self.feedback_lbl.set_markup(f"<span foreground='#c62828'>Erro ao criar atalho: {GLib.markup_escape_text(str(e))}</span>")
+
+        def refresh(self):
+            for ch in self.content_box.get_children():
+                self.content_box.remove(ch)
+
+            acc_id = self._get_active_account_id()
+            if not acc_id:
+                lbl = Gtk.Label(label="Conecte uma conta do Google Drive para visualizar itens compartilhados.")
+                lbl.set_margin_top(20)
+                self.content_box.pack_start(lbl, False, False, 0)
+                self.content_box.show_all()
+                return
+
+            drives = self.db.get_shared_drives(account_id=acc_id)
+            shared_items = self.db.get_shared_items(account_id=acc_id)
+            q = self._filter_text
+
+            if q:
+                drives = [d for d in drives if q in (d.get("name") or "").lower()]
+                shared_items = [
+                    it for it in shared_items
+                    if q in (it.get("name") or "").lower()
+                    or q in (it.get("sharing_user") or "").lower()
+                    or q in (it.get("owner_name") or "").lower()
+                ]
+
+            # Section 1: Shared Drives
+            if drives:
+                lbl_d = Gtk.Label()
+                lbl_d.set_markup(f"<b>🏢 Drives Compartilhados ({len(drives)})</b>")
+                lbl_d.set_alignment(0, 0.5)
+                self.content_box.pack_start(lbl_d, False, False, 4)
+
+                for drv in drives:
+                    frame = Gtk.Frame()
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                    row.set_margin_top(8)
+                    row.set_margin_bottom(8)
+                    row.set_margin_start(12)
+                    row.set_margin_end(12)
+
+                    d_lbl = Gtk.Label()
+                    d_lbl.set_markup(f"<b>🏢 {GLib.markup_escape_text(drv.get('name', drv['id']))}</b>")
+                    d_lbl.set_alignment(0, 0.5)
+                    row.pack_start(d_lbl, True, True, 0)
+
+                    btn_open = Gtk.Button(label="📂 Abrir")
+                    dname = (drv.get("name") or drv["id"]).replace("/", "／")
+                    btn_open.connect("clicked", lambda _, dn=dname: self._open_local_subdir(os.path.join("Drives compartilhados", dn)))
+                    row.pack_end(btn_open, False, False, 0)
+
+                    frame.add(row)
+                    self.content_box.pack_start(frame, False, False, 2)
+
+            # Section 2: Shared with Me
+            lbl_s = Gtk.Label()
+            lbl_s.set_markup(f"<b>👥 Compartilhados comigo ({len(shared_items)})</b>")
+            lbl_s.set_alignment(0, 0.5)
+            lbl_s.set_margin_top(8)
+            self.content_box.pack_start(lbl_s, False, False, 4)
+
+            if not shared_items:
+                empty = Gtk.Label(label="Nenhum arquivo ou pasta compartilhado encontrado.")
+                empty.set_opacity(0.75)
+                empty.set_alignment(0, 0.5)
+                self.content_box.pack_start(empty, False, False, 6)
+            else:
+                for it in shared_items[:120]:
+                    frame = Gtk.Frame()
+                    row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                    row.set_margin_top(8)
+                    row.set_margin_bottom(8)
+                    row.set_margin_start(12)
+                    row.set_margin_end(12)
+
+                    is_dir = bool(it.get("is_directory"))
+                    is_shortcut = it.get("mime_type") == "application/vnd.google-apps.shortcut"
+                    icon = "🔗" if is_shortcut else ("📁" if is_dir else "📄")
+                    can_write = bool(it.get("can_add_children", 1) if is_dir else it.get("can_edit", 1))
+                    perm_badge = "✏️ Editor" if can_write else "👁️ Somente leitura"
+                    who = it.get("sharing_user") or it.get("owner_name") or "Compartilhado"
+
+                    info_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                    lbl_name = Gtk.Label()
+                    lbl_name.set_markup(f"<b>{icon} {GLib.markup_escape_text(it.get('name', ''))}</b>")
+                    lbl_name.set_alignment(0, 0.5)
+                    lbl_name.set_ellipsize(Pango.EllipsizeMode.END)
+                    info_box.pack_start(lbl_name, False, False, 0)
+
+                    lbl_meta = Gtk.Label(label=f"{perm_badge}  •  {who}")
+                    lbl_meta.set_alignment(0, 0.5)
+                    lbl_meta.set_opacity(0.72)
+                    lbl_meta.set_ellipsize(Pango.EllipsizeMode.END)
+                    info_box.pack_start(lbl_meta, False, False, 0)
+                    row.pack_start(info_box, True, True, 0)
+
+                    btn_open = Gtk.Button(label="📂 Abrir")
+                    rel = os.path.join("Compartilhados comigo", (it.get("name") or "").replace("/", "／"))
+                    btn_open.connect("clicked", lambda _, r=rel: self._open_local_subdir(r))
+                    row.pack_end(btn_open, False, False, 0)
+
+                    btn_web = Gtk.Button(label="🌐 Web")
+                    btn_web.connect("clicked", lambda _, url=self._item_web_link(it): subprocess.Popen(["xdg-open", url]))
+                    row.pack_end(btn_web, False, False, 0)
+
+                    btn_link = Gtk.Button(label="📋 Link")
+                    btn_link.connect("clicked", lambda _, url=self._item_web_link(it): self._copy_link(url))
+                    row.pack_end(btn_link, False, False, 0)
+
+                    btn_sc = Gtk.Button(label="🔗 Atalho")
+                    btn_sc.set_tooltip_text("Adicionar atalho no Meu Drive")
+                    btn_sc.connect("clicked", lambda _, item=it: self._create_shortcut(item))
+                    row.pack_end(btn_sc, False, False, 0)
+
+                    btn_perm = Gtk.Button(label="⚙️ Permissões")
+                    btn_perm.set_tooltip_text("Gerenciar pessoas e acesso por link")
+                    btn_perm.connect("clicked", lambda _, item=it: self._open_share_dialog(item))
+                    row.pack_end(btn_perm, False, False, 0)
+
+                    frame.add(row)
+                    self.content_box.pack_start(frame, False, False, 2)
+
+            self.content_box.show_all()
+
+    class TrashPage(Gtk.Box):
+        """Native GTK3 view for browsing Google Drive Trash and restoring items with 1 click."""
+
+        def __init__(self, db, config: Dict[str, Any], parent_window_getter=None, api=None):
+            super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            self.db = db
+            self.config = config
+            self._get_parent = parent_window_getter or (lambda: None)
+            self.api = api
+
+            self.set_margin_top(20)
+            self.set_margin_bottom(20)
+            self.set_margin_start(25)
+            self.set_margin_end(25)
+
+            hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            title = Gtk.Label()
+            title.set_markup("<span size='x-large' weight='bold'>🗑️ Lixeira do Google Drive</span>")
+            title.set_alignment(0, 0.5)
+            hdr.pack_start(title, True, True, 0)
+
+            btn_refresh = Gtk.Button(label="🔄 Atualizar")
+            btn_refresh.connect("clicked", lambda _: self.refresh())
+            hdr.pack_end(btn_refresh, False, False, 0)
+            self.pack_start(hdr, False, False, 0)
+
+            sub = Gtk.Label(label="Visualize arquivos e pastas na Lixeira e restaure-os com 1 clique.")
+            sub.set_alignment(0, 0.5)
+            sub.set_opacity(0.78)
+            self.pack_start(sub, False, False, 0)
+
+            self.feedback_lbl = Gtk.Label(label="")
+            self.feedback_lbl.set_alignment(0, 0.5)
+            self.pack_start(self.feedback_lbl, False, False, 0)
+
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_vexpand(True)
+            self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            scroll.add(self.list_box)
+            self.pack_start(scroll, True, True, 0)
+
+            self.refresh()
+
+        def _get_active_account_id(self) -> str:
+            accounts = self.db.get_accounts()
+            return accounts[0]["account_id"] if accounts else ""
+
+        def refresh(self):
+            for ch in self.list_box.get_children():
+                self.list_box.remove(ch)
+
+            acc_id = self._get_active_account_id()
+            items = self.db.get_trashed_items(account_id=acc_id, limit=150) if acc_id else []
+            if not items:
+                lbl = Gtk.Label(label="A Lixeira está vazia.")
+                lbl.set_opacity(0.75)
+                lbl.set_margin_top(20)
+                self.list_box.pack_start(lbl, False, False, 0)
+                self.list_box.show_all()
+                return
+
+            for it in items:
+                frame = Gtk.Frame()
+                row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+                row.set_margin_top(8)
+                row.set_margin_bottom(8)
+                row.set_margin_start(12)
+                row.set_margin_end(12)
+
+                icon = "📁" if it.get("is_directory") else "📄"
+                lbl = Gtk.Label()
+                lbl.set_markup(f"<b>{icon} {GLib.markup_escape_text(it.get('name', ''))}</b>")
+                lbl.set_alignment(0, 0.5)
+                lbl.set_ellipsize(Pango.EllipsizeMode.END)
+                row.pack_start(lbl, True, True, 0)
+
+                btn_restore = Gtk.Button(label="♻️ Restaurar")
+                btn_restore.connect("clicked", lambda _, item=it: self._on_restore(item))
+                row.pack_end(btn_restore, False, False, 0)
+
+                frame.add(row)
+                self.list_box.pack_start(frame, False, False, 2)
+
+            self.list_box.show_all()
+
+        def _on_restore(self, item: Dict[str, Any]):
+            acc_id = self._get_active_account_id()
+            item_id = item["id"]
+            name = item.get("name", item_id)
+            self.feedback_lbl.set_markup(f"<span foreground='#1a73e8'>Restaurando '{GLib.markup_escape_text(name)}'...</span>")
+
+            import threading as _th
+            def _do():
+                ok = False
+                err = None
+                try:
+                    from core.auth import AuthManager
+                    from core.api import DriveAPI
+                    api = self.api or DriveAPI(AuthManager(), acc_id)
+                    ok = api.restore_file(item_id)
+                    if ok:
+                        self.db.mark_tree_trashed(item_id, False)
+                except Exception as e:
+                    err = str(e)
+                finally:
+                    try:
+                        self.db.close_thread_connection()
+                    except Exception:
+                        pass
+
+                def _done():
+                    if not self.get_realized():
+                        return False
+                    if ok:
+                        self.feedback_lbl.set_markup(
+                            f"<span foreground='#2e7d32'><b>✅ '{GLib.markup_escape_text(name)}' restaurado!</b></span>"
+                        )
+                        self.refresh()
+                    else:
+                        detail = f" ({GLib.markup_escape_text(err)})" if err else ""
+                        self.feedback_lbl.set_markup(
+                            f"<span foreground='#c62828'>❌ Falha ao restaurar '{GLib.markup_escape_text(name)}'{detail}.</span>"
+                        )
+                    return False
+                GLib.idle_add(_done)
+
+            _th.Thread(target=_do, daemon=True).start()

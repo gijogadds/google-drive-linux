@@ -7,6 +7,7 @@ import os
 import time
 import shutil
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Optional
 from core.config import CACHE_DIR, ensure_directories
 from core.docs_converter import is_google_workspace_doc, export_document_offline
@@ -24,7 +25,51 @@ class CacheManager:
         self._quota_lock = threading.Lock()
         self._chunk_locks_guard = threading.Lock()
         self._chunk_locks = {}
+        self._item_locks_guard = threading.Lock()
+        self._item_locks = {}
+        self._prefetch_pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="CachePrefetch")
+        self._prefetch_inflight = set()
+        self._prefetch_guard = threading.Lock()
         os.makedirs(self.cache_dir, exist_ok=True)
+
+    def _get_item_lock(self, item_id: str) -> threading.RLock:
+        with self._item_locks_guard:
+            lock = self._item_locks.get(item_id)
+            if lock is None:
+                if len(self._item_locks) > 2048:
+                    self._item_locks.clear()
+                lock = threading.RLock()
+                self._item_locks[item_id] = lock
+            return lock
+
+    def _schedule_prefetch(self, item_id: str, next_chunk_idx: int, total_size: int):
+        """Asynchronously warm the next chunk (N+1) for smooth sequential video/PDF streaming."""
+        next_offset = next_chunk_idx * self.chunk_size
+        if next_offset >= total_size:
+            return
+        chunk_path = self._get_chunk_path(item_id, next_chunk_idx)
+        if os.path.exists(chunk_path):
+            return
+        key = (item_id, next_chunk_idx)
+        with self._prefetch_guard:
+            if key in self._prefetch_inflight:
+                return
+            self._prefetch_inflight.add(key)
+
+        def _worker():
+            try:
+                self._ensure_chunk(item_id, next_chunk_idx, next_offset, total_size)
+            except Exception:
+                pass
+            finally:
+                with self._prefetch_guard:
+                    self._prefetch_inflight.discard(key)
+
+        try:
+            self._prefetch_pool.submit(_worker)
+        except Exception:
+            with self._prefetch_guard:
+                self._prefetch_inflight.discard(key)
 
     def _get_chunk_lock(self, item_id: str, chunk_index: int) -> threading.Lock:
         key = (item_id, chunk_index)
@@ -51,19 +96,20 @@ class CacheManager:
 
     def invalidate_item_cache(self, item_id: str):
         """Purge all cached chunks and full copy for an item when its cloud content changes."""
-        item_dir = os.path.join(self.cache_dir, item_id)
-        if os.path.isdir(item_dir):
+        with self._get_item_lock(item_id):
+            item_dir = os.path.join(self.cache_dir, item_id)
+            if os.path.isdir(item_dir):
+                try:
+                    shutil.rmtree(item_dir, ignore_errors=True)
+                except Exception:
+                    pass
             try:
-                shutil.rmtree(item_dir, ignore_errors=True)
+                with self.db._get_connection() as conn:
+                    conn.execute("DELETE FROM cache_blocks WHERE item_id = ?", (item_id,))
+                    conn.execute("UPDATE items SET local_cache_path = NULL WHERE id = ?", (item_id,))
+                    conn.commit()
             except Exception:
                 pass
-        try:
-            with self.db._get_connection() as conn:
-                conn.execute("DELETE FROM cache_blocks WHERE item_id = ?", (item_id,))
-                conn.execute("UPDATE items SET local_cache_path = NULL WHERE id = ?", (item_id,))
-                conn.commit()
-        except Exception:
-            pass
 
     def invalidate_if_changed(self, item_id: str, new_md5: str):
         """Invalidate local cache if the cloud MD5 checksum changed."""
@@ -77,7 +123,7 @@ class CacheManager:
 
     def read(self, item_id: str, offset: int, length: int, total_size: int) -> bytes:
         """Read requested byte slice from local cache or stream chunk from Google Drive."""
-        if total_size <= 0 or offset >= total_size:
+        if length <= 0 or total_size <= 0 or offset >= total_size:
             return b""
         if offset + length > total_size:
             length = total_size - offset
@@ -85,9 +131,12 @@ class CacheManager:
         # Serve directly from full local copy if offline-pinned or previously fully cached
         full_path = self._get_full_cache_path(item_id)
         if os.path.exists(full_path):
-            with open(full_path, "rb") as f:
-                f.seek(offset)
-                return f.read(length)
+            try:
+                with open(full_path, "rb") as f:
+                    f.seek(offset)
+                    return f.read(length)
+            except FileNotFoundError:
+                pass
 
         start_chunk = offset // self.chunk_size
         end_chunk = (offset + length - 1) // self.chunk_size
@@ -112,6 +161,10 @@ class CacheManager:
 
             if remaining <= 0:
                 break
+
+        # Schedule background read-ahead for chunk (end_chunk + 1)
+        if (end_chunk + 1) * self.chunk_size < total_size:
+            self._schedule_prefetch(item_id, end_chunk + 1, total_size)
 
         return bytes(result)
 
@@ -160,17 +213,19 @@ class CacheManager:
                     raise OSError(f"Incomplete range read: expected {chunk_len} bytes, got {len(data)}")
 
             tmp_path = f"{chunk_path}.{threading.get_ident()}.tmp"
-            try:
-                with open(tmp_path, "wb") as f:
-                    f.write(data)
-                os.replace(tmp_path, chunk_path)
-            except Exception:
-                if os.path.exists(tmp_path):
-                    try:
-                        os.remove(tmp_path)
-                    except OSError:
-                        pass
-                raise
+            with self._get_item_lock(item_id):
+                os.makedirs(os.path.dirname(chunk_path), exist_ok=True)
+                try:
+                    with open(tmp_path, "wb") as f:
+                        f.write(data)
+                    os.replace(tmp_path, chunk_path)
+                except Exception:
+                    if os.path.exists(tmp_path):
+                        try:
+                            os.remove(tmp_path)
+                        except OSError:
+                            pass
+                    raise
 
             with self.db._get_connection() as conn:
                 conn.execute("""
@@ -223,31 +278,55 @@ class CacheManager:
 
     def unpin_file(self, item_id: str):
         """Unpin file and free full local cached copy."""
-        item = self.db.get_item(item_id)
-        lp = item.get("local_cache_path") if item else None
-        if lp and os.path.exists(lp):
-            try:
-                os.remove(lp)
-            except Exception:
-                pass
-        full_path = self._get_full_cache_path(item_id)
-        if os.path.exists(full_path):
-            try:
-                os.remove(full_path)
-            except Exception:
-                pass
-        self.db.set_pinned(item_id, False)
-        self.db.update_sync_status(item_id, "online_only", local_cache_path=None)
+        with self._get_item_lock(item_id):
+            item = self.db.get_item(item_id)
+            lp = item.get("local_cache_path") if item else None
+            if lp and os.path.exists(lp):
+                try:
+                    os.remove(lp)
+                except Exception:
+                    pass
+            full_path = self._get_full_cache_path(item_id)
+            if os.path.exists(full_path):
+                try:
+                    os.remove(full_path)
+                except Exception:
+                    pass
+            self.db.set_pinned(item_id, False)
+            self.db.update_sync_status(item_id, "online_only", local_cache_path=None)
 
     def write_direct(self, item_id: str, data: bytes) -> str:
         """Write modified file directly to full cache atomically and mark dirty for sync worker."""
-        full_path = self._get_full_cache_path(item_id)
-        tmp_path = f"{full_path}.{threading.get_ident()}.tmp"
-        with open(tmp_path, "wb") as f:
-            f.write(data)
-        os.replace(tmp_path, full_path)
-        self.db.update_sync_status(item_id, "syncing", local_cache_path=full_path)
-        return full_path
+        with self._get_item_lock(item_id):
+            item_dir = self._get_item_dir(item_id)
+            full_path = os.path.join(item_dir, "full.bin")
+            tmp_path = f"{full_path}.{threading.get_ident()}.tmp"
+            try:
+                with open(tmp_path, "wb") as f:
+                    f.write(data)
+                os.replace(tmp_path, full_path)
+            except Exception:
+                if os.path.exists(tmp_path):
+                    try:
+                        os.remove(tmp_path)
+                    except OSError:
+                        pass
+                raise
+            # Purge stale chunk_*.bin files so full.bin is the sole source of truth
+            try:
+                for fname in os.listdir(item_dir):
+                    if fname.startswith("chunk_") and fname.endswith(".bin"):
+                        try:
+                            os.remove(os.path.join(item_dir, fname))
+                        except OSError:
+                            pass
+                with self.db._get_connection() as conn:
+                    conn.execute("DELETE FROM cache_blocks WHERE item_id = ?", (item_id,))
+                    conn.commit()
+            except Exception:
+                pass
+            self.db.update_sync_status(item_id, "syncing", local_cache_path=full_path)
+            return full_path
 
     def enforce_quota_if_needed(self, force: bool = False):
         """Evict oldest unpinned chunks if cache exceeds quota (throttled to avoid constant os.walk)."""
@@ -281,13 +360,15 @@ class CacheManager:
 
                     for row in rows:
                         item_id, chunk_index = row[0], row[1]
-                        p = self._get_chunk_path(item_id, chunk_index)
-                        if os.path.exists(p):
-                            try:
-                                os.remove(p)
-                            except Exception:
-                                pass
-                        cursor.execute("DELETE FROM cache_blocks WHERE item_id = ? AND chunk_index = ?", (item_id, chunk_index))
+                        chunk_lock = self._get_chunk_lock(item_id, chunk_index)
+                        with chunk_lock:
+                            p = self._get_chunk_path(item_id, chunk_index)
+                            if os.path.exists(p):
+                                try:
+                                    os.remove(p)
+                                except Exception:
+                                    pass
+                            cursor.execute("DELETE FROM cache_blocks WHERE item_id = ? AND chunk_index = ?", (item_id, chunk_index))
                     conn.commit()
         finally:
             self._quota_lock.release()

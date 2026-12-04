@@ -48,7 +48,7 @@ class DiagnosticCollector:
                 pass
 
         # Check installed dependencies
-        for tool in ["fuse3", "nautilus", "google-chrome", "chromium", "google-chrome-stable"]:
+        for tool in ["fusermount3", "nautilus", "google-chrome", "chromium", "google-chrome-stable"]:
             info[f"tool_{tool}"] = "Instalado" if shutil.which(tool) else "Não encontrado"
 
         return info
@@ -104,10 +104,20 @@ class DiagnosticCollector:
     def sanitize(text: str) -> str:
         """Sanitize sensitive OAuth tokens, emails, and passwords from report."""
         import re
-        # Obfuscate Bearer tokens
+        if not text:
+            return ""
+        # Obfuscate Bearer tokens & GitHub tokens
         text = re.sub(r'Bearer\s+[A-Za-z0-9_\-\.]+', 'Bearer [REDACTED_TOKEN]', text)
-        # Obfuscate Client secrets
-        text = re.sub(r'client_secret["\']?\s*:\s*["\']?[A-Za-z0-9_\-]+', 'client_secret: [REDACTED_SECRET]', text)
+        text = re.sub(r'\b(ghp|gho|ghu|ghs|ghr|github_pat)_[A-Za-z0-9_]+\b', '[REDACTED_GH_TOKEN]', text)
+        # Obfuscate OAuth secrets/tokens in JSON or key=value
+        text = re.sub(
+            r'(client_secret|refresh_token|access_token|password)["\']?\s*[:=]\s*["\']?[A-Za-z0-9_\-\./]+["\']?',
+            r'\1: [REDACTED]',
+            text,
+            flags=re.IGNORECASE,
+        )
+        # Obfuscate email addresses
+        text = re.sub(r'[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}', '[REDACTED_EMAIL]', text)
         return text
 
 

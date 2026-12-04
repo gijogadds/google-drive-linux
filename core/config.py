@@ -2,12 +2,44 @@
 Google Drive for Linux - Configuration & Environment Manager
 """
 import os
+import copy
 import json
 import shutil
 import subprocess
+import threading
 import urllib.parse
 from pathlib import Path
 from typing import Dict, Any, Optional, List
+
+_CONFIG_WRITE_LOCK = threading.Lock()
+
+
+def _atomic_write_text(path: str, content: str, mode: Optional[int] = None):
+    """Write text atomically via sibling temp file + fsync + os.replace."""
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    tmp_path = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+    try:
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            f.write(content)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        if mode is not None:
+            try:
+                os.chmod(tmp_path, mode)
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 APP_NAME = "google-drive-linux"
 DEFAULT_MOUNT_POINT = os.path.expanduser("~/GoogleDrive")
@@ -133,18 +165,31 @@ def ensure_nautilus_mount_icons(config: Dict[str, Any]) -> bool:
         if desired_lines:
             new_content += "\n".join(desired_lines) + "\n"
 
-        tmp_fstab = os.path.join(CACHE_DIR, "fstab.gdrive.tmp")
+        tmp_fstab = os.path.join(CACHE_DIR, f"fstab.gdrive.{os.getpid()}.tmp")
         os.makedirs(CACHE_DIR, exist_ok=True)
         with open(tmp_fstab, "w", encoding="utf-8") as f:
             f.write(new_content)
 
         res_ok = False
-        if os.geteuid() == 0:
-            shutil.copy2(tmp_fstab, fstab_path)
-            res_ok = True
-        elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
-            res = subprocess.run(["pkexec", "cp", tmp_fstab, fstab_path], capture_output=True)
-            res_ok = (res.returncode == 0)
+        try:
+            if os.geteuid() == 0:
+                stage = "/etc/fstab.gdrive.tmp"
+                shutil.copy2(tmp_fstab, stage)
+                os.chmod(stage, 0o644)
+                os.replace(stage, fstab_path)
+                res_ok = True
+            elif os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+                res = subprocess.run(
+                    ["pkexec", "sh", "-c", 'cp "$1" /etc/fstab.gdrive.tmp && chmod 644 /etc/fstab.gdrive.tmp && mv /etc/fstab.gdrive.tmp /etc/fstab', "_", tmp_fstab],
+                    capture_output=True,
+                )
+                res_ok = (res.returncode == 0)
+        finally:
+            try:
+                if os.path.exists(tmp_fstab):
+                    os.unlink(tmp_fstab)
+            except OSError:
+                pass
     except Exception as e:
         print(f"[Config] Aviso ao atualizar ícones do Nautilus em /etc/fstab: {e}")
         res_ok = False
@@ -172,8 +217,8 @@ def ensure_apparmor_allows_mount(mount_point: str) -> bool:
 
     rule_cmd = (
         "mkdir -p /etc/apparmor.d/local && "
-        "printf 'mount fstype=@{fuse_types} options=(nosuid,nodev) options in (ro,rw,noatime,dirsync,nodiratime,noexec,sync) -> /run/media/**/,\n"
-        "umount /run/media/**/,\n' > /etc/apparmor.d/local/fusermount3 && "
+        "printf '\\nmount fstype=@{fuse_types} options=(nosuid,nodev) options in (ro,rw,noatime,dirsync,nodiratime,noexec,sync) -> /run/media/**/,\n"
+        "umount /run/media/**/,\n' >> /etc/apparmor.d/local/fusermount3 && "
         "apparmor_parser -r /etc/apparmor.d/fusermount3"
     )
     try:
@@ -188,16 +233,36 @@ def ensure_apparmor_allows_mount(mount_point: str) -> bool:
     return False
 
 
+def _run_fusermount_unmount(target: str):
+    """Safely invoke fusermount3 or fusermount (guarding against missing binaries)."""
+    if not target:
+        return
+    for bin_name in ("fusermount3", "fusermount"):
+        exe = shutil.which(bin_name)
+        if exe:
+            try:
+                subprocess.run([exe, "-uz", target], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL, check=False, timeout=5)
+            except Exception:
+                pass
+
+
 def unmount_fuse_path(path: str, remove_if_empty: bool = False):
     """Safely unmount a FUSE mountpoint (including symlinked AppArmor fallback) and optionally remove it if empty."""
     if not path:
         return
-    fallback_mount = os.path.expanduser("~/.cache/google-drive-linux/fuse_mnt")
-    subprocess.run(["fusermount3", "-uz", path], stderr=subprocess.DEVNULL, check=False)
-    subprocess.run(["fusermount", "-uz", path], stderr=subprocess.DEVNULL, check=False)
+    link_target = None
     if os.path.islink(path):
-        subprocess.run(["fusermount3", "-uz", fallback_mount], stderr=subprocess.DEVNULL, check=False)
-        subprocess.run(["fusermount", "-uz", fallback_mount], stderr=subprocess.DEVNULL, check=False)
+        try:
+            link_target = os.readlink(path)
+        except OSError:
+            link_target = None
+
+    _run_fusermount_unmount(path)
+    if link_target:
+        _run_fusermount_unmount(link_target)
+        fallback_mount = os.path.expanduser("~/.cache/google-drive-linux/fuse_mnt")
+        if link_target != fallback_mount:
+            _run_fusermount_unmount(fallback_mount)
         if remove_if_empty:
             try:
                 os.unlink(path)
@@ -210,6 +275,24 @@ def unmount_fuse_path(path: str, remove_if_empty: bool = False):
                 os.rmdir(path)
         except OSError:
             pass
+
+
+def get_all_configured_mount_points() -> List[str]:
+    """Side-effect-free list of all configured FUSE mount points (for systemd ExecStartPre/ExecStopPost)."""
+    raw = _read_raw_config()
+    mounts: List[str] = []
+    seen = set()
+    candidates = [raw.get("mount_point"), DEFAULT_MOUNT_POINT]
+    acc_mounts = raw.get("account_mounts")
+    if isinstance(acc_mounts, dict):
+        candidates.extend(acc_mounts.values())
+    for mp in candidates:
+        if isinstance(mp, str) and mp.strip():
+            clean = os.path.expanduser(mp.strip())
+            if clean not in seen:
+                seen.add(clean)
+                mounts.append(clean)
+    return mounts
 
 
 def _read_raw_config() -> Dict[str, Any]:
@@ -439,8 +522,8 @@ def reconcile_external_disk_mounts(config: Dict[str, Any], persist: bool = True)
 
     if any_changed and persist:
         try:
-            with open(CONFIG_FILE_PATH, "w", encoding="utf-8") as f:
-                json.dump(config, f, indent=2)
+            with _CONFIG_WRITE_LOCK:
+                _atomic_write_text(CONFIG_FILE_PATH, json.dumps(config, indent=2))
             ensure_nautilus_mount_icons(config)
         except Exception as e:
             print(f"[Config] Erro ao salvar migração automática de disco: {e}")
@@ -457,9 +540,14 @@ def ensure_directories():
     active_cache = raw.get("cache_dir") or CACHE_DIR
 
     # If user configured a custom mount point different from DEFAULT_MOUNT_POINT,
-    # clean up DEFAULT_MOUNT_POINT if it is a leftover mount or empty directory.
-    if active_mount != DEFAULT_MOUNT_POINT and os.path.exists(DEFAULT_MOUNT_POINT):
-        unmount_fuse_path(DEFAULT_MOUNT_POINT, remove_if_empty=True)
+    # clean up DEFAULT_MOUNT_POINT if it is a leftover or stale ENOTCONN mount.
+    if active_mount != DEFAULT_MOUNT_POINT:
+        try:
+            needs_clean = os.path.lexists(DEFAULT_MOUNT_POINT)
+        except OSError:
+            needs_clean = True
+        if needs_clean:
+            unmount_fuse_path(DEFAULT_MOUNT_POINT, remove_if_empty=True)
 
     for path in [CONFIG_DIR, active_cache, LOG_DIR, active_mount]:
         if os.path.islink(path):
@@ -571,8 +659,7 @@ def sync_gtk_bookmarks(config: Optional[Dict[str, Any]] = None) -> bool:
 
     final_lines = filtered_lines + new_entries
     try:
-        with open(bookmarks_file, "w", encoding="utf-8") as f:
-            f.write("\n".join(final_lines) + ("\n" if final_lines else ""))
+        _atomic_write_text(bookmarks_file, "\n".join(final_lines) + ("\n" if final_lines else ""))
         return True
     except Exception as e:
         print(f"[Config] Aviso ao atualizar favoritos do GTK: {e}")
@@ -726,10 +813,17 @@ def update_workspace_desktop_entries(config: Optional[Dict[str, Any]] = None) ->
         if mp:
             action_id = f"Folder_{acc_id}"
             gd_actions.append(action_id)
+            safe_mp = (
+                mp.replace("\\", "\\\\")
+                .replace('"', '\\"')
+                .replace("$", "\\$")
+                .replace("`", "\\`")
+                .replace("%", "%%")
+            )
             gd_action_blocks.append(
                 f"[Desktop Action {action_id}]\n"
                 f"Name=Abrir Pasta ({disp})\n"
-                f"Exec=xdg-open \"{mp}\""
+                f"Exec=xdg-open \"{safe_mp}\""
             )
 
     gd_content = (
@@ -758,8 +852,11 @@ def update_workspace_desktop_entries(config: Optional[Dict[str, Any]] = None) ->
     except Exception:
         pass
 
-    if updated_any:
-        subprocess.run(["update-desktop-database", user_apps_dir], stderr=subprocess.DEVNULL, check=False)
+    if updated_any and shutil.which("update-desktop-database"):
+        try:
+            subprocess.run(["update-desktop-database", user_apps_dir], stderr=subprocess.DEVNULL, check=False)
+        except Exception:
+            pass
 
     return True
 
@@ -843,27 +940,29 @@ def load_config() -> Dict[str, Any]:
     """Load configuration from disk or create default."""
     ensure_directories()
     if not os.path.exists(CONFIG_FILE_PATH):
-        save_config(DEFAULT_CONFIG)
-        return DEFAULT_CONFIG.copy()
+        default_copy = copy.deepcopy(DEFAULT_CONFIG)
+        save_config(default_copy)
+        return default_copy
 
     try:
         with open(CONFIG_FILE_PATH, "r", encoding="utf-8") as f:
             user_config = json.load(f)
-            merged = DEFAULT_CONFIG.copy()
-            merged.update(user_config)
+            merged = copy.deepcopy(DEFAULT_CONFIG)
+            if isinstance(user_config, dict):
+                merged.update(user_config)
             reconcile_external_disk_mounts(merged, persist=True)
             return merged
     except Exception as e:
         print(f"[Config] Error loading configuration: {e}. Using defaults.")
-        return DEFAULT_CONFIG.copy()
+        return copy.deepcopy(DEFAULT_CONFIG)
 
 
 def save_config(config: Dict[str, Any]):
     """Save configuration to disk."""
     reconcile_external_disk_mounts(config, persist=False)
     ensure_directories()
-    with open(CONFIG_FILE_PATH, "w", encoding="utf-8") as f:
-        json.dump(config, f, indent=2)
+    with _CONFIG_WRITE_LOCK:
+        _atomic_write_text(CONFIG_FILE_PATH, json.dumps(config, indent=2))
     sync_gtk_bookmarks(config)
     update_workspace_desktop_entries(config)
 

@@ -77,9 +77,35 @@ def run_auth_window(auth_url: str, redirect_uri: str, session_dir: str):
         "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
     )
 
+    import urllib.parse
+
     clean_redirect = redirect_uri.rstrip("/")
 
     closed = False
+    pending_timeouts = []
+
+    def _is_callback_uri(uri: str) -> bool:
+        if not uri:
+            return False
+        if clean_redirect and uri.startswith(clean_redirect):
+            return True
+        try:
+            parsed = urllib.parse.urlparse(uri)
+            return parsed.hostname in ("127.0.0.1", "localhost")
+        except Exception:
+            return False
+
+    def _on_destroy(*_args):
+        nonlocal closed
+        closed = True
+        for tid in list(pending_timeouts):
+            try:
+                GLib.source_remove(tid)
+            except Exception:
+                pass
+        pending_timeouts.clear()
+        if Gtk.main_level() > 0:
+            Gtk.main_quit()
 
     def _close_app():
         nonlocal closed
@@ -89,23 +115,22 @@ def run_auth_window(auth_url: str, redirect_uri: str, session_dir: str):
                 window.destroy()
             except Exception:
                 pass
-            Gtk.main_quit()
         return False
 
     def _on_load_changed(wv, load_event):
         uri = wv.get_uri() or ""
         # Check if Google redirected back to our local OAuth callback server
-        if uri.startswith(clean_redirect) or "127.0.0.1" in uri:
+        if _is_callback_uri(uri):
             if load_event == WebKit2.LoadEvent.FINISHED:
-                GLib.timeout_add(800, _close_app)
+                pending_timeouts.append(GLib.timeout_add(800, _close_app))
 
     def _on_decide_policy(wv, decision, decision_type):
         if decision_type == WebKit2.PolicyDecisionType.NAVIGATION_ACTION:
             action = decision.get_navigation_action()
             req = action.get_request()
             uri = req.get_uri() if req else ""
-            if uri.startswith(clean_redirect) or "127.0.0.1" in uri:
-                GLib.timeout_add(1500, _close_app)
+            if _is_callback_uri(uri):
+                pending_timeouts.append(GLib.timeout_add(1500, _close_app))
         return False
 
     webview.connect("load-changed", _on_load_changed)
@@ -113,7 +138,7 @@ def run_auth_window(auth_url: str, redirect_uri: str, session_dir: str):
 
     window.add(webview)
     webview.load_uri(auth_url)
-    window.connect("destroy", Gtk.main_quit)
+    window.connect("destroy", _on_destroy)
     window.show_all()
     Gtk.main()
 
